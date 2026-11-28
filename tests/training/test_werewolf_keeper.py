@@ -176,6 +176,10 @@ class FakeSlurm:
         self.cancelled.append(name)
         self.queue = [j for j in self.queue if j["name"] != name]
 
+    def cancel_ids(self, ids):
+        self.cancelled += list(ids)
+        self.queue = [j for j in self.queue if j["id"] not in ids]
+
 
 def test_tick_submits_chain_links_and_a_gap_job(tmp_path):
     spec = make_spec(tmp_path)
@@ -424,6 +428,17 @@ def test_extra_gap_job_gives_its_gpus_back_when_someone_needs_them(tmp_path):
     assert "scancel -u" in calls.read_text() and "--name=wwc-t-gap1" in calls.read_text()
 
 
+def test_every_gap_job_runs_the_yield_watch(tmp_path):
+    """Off the extra partitions too: a gap job is never part of the chains' minimum."""
+    wait_for_cancel = f'while ! grep -q "scancel -u" {tmp_path}/calls 2>/dev/null; do /bin/sleep 0.1; done; ' \
+                      'touch "$RUN_DIR/STOP"; exit 0'
+    run, calls, env = _fake_cluster(tmp_path, player=wait_for_cancel)
+    env.update(SLURM_JOB_PARTITION="dgx", EXTRA_GPU_PARTITIONS="", YIELD_POLL="0.2")
+    out = _run_chain_job(env, "gap1")
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert "gave back" in out.stdout and "--name=wwc-t-gap1" in calls.read_text()
+
+
 def test_chain_jobs_never_run_the_yield_watch(tmp_path):
     run, calls, env = _fake_cluster(tmp_path)
     env.update(SLURM_JOB_PARTITION="dgxh100", EXTRA_GPU_PARTITIONS="dgxh100", YIELD_POLL="0.1")
@@ -537,6 +552,42 @@ def test_extra_v100s_are_taken_and_given_back_like_h100s(tmp_path):
     # one V100 chain between jobs: the gap job covers our 12-V100 minimum, so it keeps its GPUs
     short = kp.by_role(spec, [j for j in jobs if j["name"] != "wwc-run1-v100b"] + [gap])
     assert not kp.is_extra(spec, short, gap) and kp.yield_reason(spec, short, gap, [want(2, "dgx")], nodes) is None
+
+
+def test_gpus_beyond_our_minimum_are_given_back_off_the_extra_partitions_too(tmp_path):
+    spec = make_spec(tmp_path, extra_partitions=[])
+    want = dict(kp.parse_request({"NumNodes": "1", "NumCPUs": "4", "TresPerNode": "gres/gpu:2", "Partition": "dgx"}),
+                job="777", user="x", reason="Resources")
+    # The H100 chain waits; a V100 gap job stands in for it, but the V100 chains hold their 12 already.
+    jobs = [j for j in full_chains(running=True) if j["partition"] != "dgxh100"] + [job(120, "h100", part="dgxh100")]
+    gap = job(900, "gap1", "RUNNING", "dgx", 4, node="d3", reason="None")
+    roles = kp.by_role(spec, jobs + [gap])
+    nodes = {"dgx": {"d3": free(0, 40, 200)}, "dgxh100": {}}
+    assert not kp.is_extra(spec, roles, gap) and kp.beyond_target(spec, roles, gap)
+    assert "job 777" in kp.yield_reason(spec, roles, gap, [want], nodes)
+    # ... and the keeper does not put such a stand-in where that user's job could start.
+    fake = FakeSlurm(jobs, {"dgx": {"d3": free(4, 40, 200)}, "dgxh100": {}})
+    fake.waiting_requests = lambda part: [want] if part == "dgx" else []
+    summary = kp.tick(spec["run_dir"], slurm=fake, now=1000.0, wait=False)
+    assert not any("--job-name=wwc-run1-gap1" in a for a, _ in fake.submitted)
+    assert any("no extra GPUs taken on dgx" in a and "777" in a for a in summary["actions"]), summary["actions"]
+    # A gap job covering a V100 shortfall is part of the minimum: kept.
+    short = kp.by_role(spec, [j for j in jobs if j["name"] != "wwc-run1-v100b"] + [gap])
+    assert kp.yield_reason(spec, short, gap, [want], nodes) is None
+
+
+def test_gap_job_beyond_our_minimum_loses_its_queued_follow_up(tmp_path):
+    spec = make_spec(tmp_path)
+    gap = job(900, "gap1", "RUNNING", "dgxh100", 2, node="h1", reason="None")
+    nxt = job(901, "gap1", "PENDING", "dgxh100", 2, reason="Dependency", dep="afterany:900")
+    fake = FakeSlurm(full_chains(running=True) + [gap, nxt], {"dgxh100": {"h1": free(0)}, "dgx": {}})
+    summary = kp.tick(spec["run_dir"], slurm=fake, now=1000.0, wait=False)
+    assert fake.cancelled == ["901"] and any("follow-up(s) 901" in a for a in summary["actions"])
+    # covering a shortfall: the follow-up stays (it renews our minimum)
+    jobs = [j for j in full_chains(running=True) if j["partition"] != "dgxh100"] + [job(120, "h100", part="dgxh100")]
+    fake = FakeSlurm(jobs + [gap, nxt], {"dgxh100": {"h1": free(0)}, "dgx": {}})
+    kp.tick(spec["run_dir"], slurm=fake, now=1000.0, wait=False)
+    assert "901" not in fake.cancelled
 
 
 def test_sbatch_opts_time_min(tmp_path):

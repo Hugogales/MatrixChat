@@ -18,7 +18,11 @@ Each ``tick`` the keeper
    renews itself like a chain (one follow-up), until the keeper ends it;
 3. ends gap jobs that are no longer needed: when the chains hold their target,
    when one of our chain jobs is blocked by the per-user job limit, or when a
-   gap job holds GPUs a waiting chain job needs to start;
+   gap job holds GPUs a waiting chain job needs to start. Only the chains' own
+   GPUs are kept from other users: a gap job beyond the chains' target on its
+   partition gives its GPUs back as soon as another user's waiting job fits in
+   them (chain.sh checks every 30 s), has its queued follow-up cancelled, and is not
+   placed where another user's waiting job could use the free GPUs;
 4. cancels a gap job still waiting after ``patience_minutes`` (that hole
    closed) and does not try that size on that partition again for
    ``backoff_minutes``;
@@ -253,6 +257,9 @@ class Slurm:
     def cancel_name(self, name):
         subprocess.run(["scancel", "-u", self.user, f"--name={name}"], capture_output=True, timeout=60, check=False)
 
+    def cancel_ids(self, ids):
+        subprocess.run(["scancel", *ids], capture_output=True, timeout=60, check=False)
+
 
 # ----------------------------------------------------------------------------
 # Decisions
@@ -369,22 +376,28 @@ def _free_nodes(nodes, partitions):
     return merged
 
 
-def is_extra(spec, roles, job):
-    """A gap job is *extra* when it sits on an extra partition and the chains there already
-    hold their target without it (then it is given back when someone else needs the GPUs)."""
+def beyond_target(spec, roles, job):
+    """A gap job holds GPUs *beyond our minimum* when the chains on its partition already hold
+    their target without it (or no chain asks for that partition), whatever ``extra_partitions``
+    says: only the chains' own GPUs are kept from other users."""
     part = job["partition"]
-    if part not in spec.get("extra_partitions", []):
-        return False
     target = sum(c["gpus"] for c in spec["chains"] if c["partition"] == part)
     held = sum(j["gpus"] for c in spec["chains"] if c["partition"] == part
                for j in roles.get(c["role"], []) if j["state"] == "RUNNING")
     return held >= target
 
 
+def is_extra(spec, roles, job):
+    """A gap job is *extra* when it sits on an extra partition and is beyond our minimum there:
+    the keeper keeps it (instead of ending it) until someone else needs the GPUs."""
+    return job["partition"] in spec.get("extra_partitions", []) and beyond_target(spec, roles, job)
+
+
 def yield_reason(spec, roles, job, requests, nodes):
-    """Why running gap job ``job`` should give its GPUs back now (None: keep them): it is extra,
-    and another user's waiting job would fit once these GPUs are free (and doesn't fit without)."""
-    if not job or job["state"] != "RUNNING" or not is_extra(spec, roles, job):
+    """Why running gap job ``job`` should give its GPUs back now (None: keep them): it is beyond
+    our minimum on its partition, and another user's waiting job would fit once these GPUs are
+    free (and doesn't fit without)."""
+    if not job or job["state"] != "RUNNING" or not beyond_target(spec, roles, job):
         return None
     give = {job["node"]: (job["gpus"], job["gpus"] * spec["cpus_per_gpu"],
                           job["gpus"] * spec["mem_per_gpu_gb"] * 1024)}
@@ -587,10 +600,21 @@ def tick(run_dir, slurm=None, now=None, dry_run=False, log=print, wait=True):
         node_parts = list(dict.fromkeys(spec["gap_partitions"] + spec.get("extra_partitions", [])))
         nodes = slurm.nodes(node_parts)
         requests = []
-        if spec.get("extra_partitions") and hasattr(slurm, "waiting_requests"):
-            for part in spec["extra_partitions"]:
+        if hasattr(slurm, "waiting_requests"):
+            for part in node_parts:
                 requests += [r for r in slurm.waiting_requests(part) if r["job"] not in {x["job"] for x in requests}]
         queue, cancel, fill = plan(spec, roles, nodes, state, now, stopped_chains(run_dir, spec), requests)
+        # A gap job beyond our minimum must not renew itself: its queued follow-up would be first in
+        # line for these GPUs at the 24 h handover, ahead of other users. The keeper re-places it.
+        for g in gap_roles(spec):
+            if g in {r for r, _ in cancel}:
+                continue
+            rj = next((j for j in roles.get(g, []) if j["state"] == "RUNNING"), None)
+            follow = [j["id"] for j in roles.get(g, []) if j["state"] == "PENDING"]
+            if rj and follow and beyond_target(spec, roles, rj):
+                act(f"{g}: cancel queued follow-up(s) {', '.join(follow)}: job {rj['id']} holds GPUs beyond our minimum")
+                if not dry_run:
+                    slurm.cancel_ids(follow)
         for role, after, count in queue:
             act(f"chain {role}: queue {count} job(s) after {after or 'nothing'}")
             if not dry_run:
@@ -622,16 +646,18 @@ def tick(run_dir, slurm=None, now=None, dry_run=False, log=print, wait=True):
                 break
             tried = 0
             cands = holes(spec, nodes, limit, short, state.get("backoff"), now, parts=parts)
+            # GPUs beyond our minimum (a partition whose chains hold their target) are never taken
+            # where another user's waiting job could use the free GPUs now.
+            wanted = {}
+            for r in requests:
+                if request_fits(r, _free_nodes(nodes, r["partitions"])):
+                    for rp in r["partitions"]:
+                        wanted.setdefault(rp, r)
+            blocked = [p for p in dict.fromkeys(c[0] for c in cands) if p in wanted and short.get(p, 0) <= 0]
+            for wp in blocked:
+                act(f"{g}: no extra GPUs taken on {wp}: another user's job {wanted[wp]['job']} could use them")
+            cands = [c for c in cands if c[0] not in blocked]
             if mode == "extra":
-                # Not on a partition where another user's waiting job could use the free GPUs now.
-                wanted = {}
-                for r in requests:
-                    if request_fits(r, _free_nodes(nodes, r["partitions"])):
-                        for rp in r["partitions"]:
-                            wanted.setdefault(rp, r)
-                for wp in [x for x in parts if x in wanted and any(c[0] == x for c in cands)]:
-                    act(f"{g}: no extra GPUs taken on {wp}: another user's job {wanted[wp]['job']} could use them")
-                cands = [c for c in cands if c[0] not in wanted]
                 # Most work first: an H100 does ~2.3x a V100's (GPU_SPEED).
                 cands.sort(key=lambda c: -c[2] * GPU_SPEED.get(c[0], 1.0))
             for part, node, n in cands:
@@ -813,7 +839,7 @@ def main(argv=None):
         s = sub.add_parser(name)
         s.add_argument("--run_dir", required=True)
     y = sub.add_parser("yield-check", help="Exit 0 and print why if this gap job should give its extra GPUs "
-                                           "back now (chain.sh asks every minute); exit 1 to keep them.")
+                                           "back now (chain.sh asks every 30 s); exit 1 to keep them.")
     y.add_argument("--run_dir", required=True)
     y.add_argument("--job", required=True)
     n = sub.add_parser("announce", help="Send an ntfy status alert with a squeue summary (stop.sh / start.sh).")

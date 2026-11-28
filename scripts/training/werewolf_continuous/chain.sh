@@ -73,7 +73,7 @@ chain_start() {
   _chain_top_up
   # Every job that starts got GPUs: say which, where and whether they work.
   _chain_gpu_alert "${ran:-0}" "$hold"
-  if _chain_is_extra_slot; then
+  if _chain_is_gap; then
     _chain_yield_watch &
   fi
   _chain_main "$hold"
@@ -278,22 +278,17 @@ _chain_wait_resume() {
   return 0
 }
 
-# Is this the gap slot on a partition where we also take GPUs beyond the chain targets
-# (EXTRA_GPU_PARTITIONS, launch.env)? Then _chain_yield_watch runs next to the job.
-_chain_is_extra_slot() {
-  [ "${CHAIN_ROLE#gap}" != "$CHAIN_ROLE" ] && case ",${EXTRA_GPU_PARTITIONS:-}," in
-    *",${SLURM_JOB_PARTITION:-?},"*) true ;;
-    *) false ;;
-  esac
+_chain_is_gap() {
+  [ "${CHAIN_ROLE#gap}" != "$CHAIN_ROLE" ]
 }
 
-# Extra GPUs: every YIELD_POLL (60) s ask the keeper whether another user's waiting job needs this
-# job's GPUs (keeper.py yield_reason: only when the chains there hold their target without it, and
-# the waiting job fits once these GPUs are free). If so, say so and cancel this job and its queued
-# follow-up: the GPUs are free at once.
+# Every gap job: every YIELD_POLL (30) s ask the keeper whether another user's waiting job needs this
+# job's GPUs (keeper.py yield_reason: only when the chains on this partition hold their target without
+# it, and the waiting job fits once these GPUs are free). If so, say so and cancel this job and its
+# queued follow-up: the GPUs are free at once. The main chains never yield.
 _chain_yield_watch() {
   local why
-  while sleep "${YIELD_POLL:-60}"; do
+  while sleep "${YIELD_POLL:-30}"; do
     [ -f "$RUN_DIR/STOP" ] && return 0
     if why="$("${CHAIN_PY3:-python}" -m training.werewolf_rl.keeper yield-check --run_dir "$RUN_DIR" \
         --job "$SLURM_JOB_ID" 2>/dev/null)"; then
@@ -339,7 +334,7 @@ _chain_gpu_alert() {
   fi
   status="working (${CHAIN_PY_INFO:-python ok})"
   [ -n "$hold" ] && status="IDLE, GPUs kept: $hold"
-  _chain_is_extra_slot && status="$status. Gap slot: GPUs beyond our chain targets are given back as soon as another user's job needs them"
+  _chain_is_gap && status="$status. Gap slot: GPUs beyond our chain targets are given back as soon as another user's job needs them"
   chain_notify gpu "Werewolf RL ${RUN_NAME:-?}: got ${n}x ${model:-GPU} on $(hostname -s) (partition ${SLURM_JOB_PARTITION:-?}) - $CHAIN_ROLE job $SLURM_JOB_ID, $how, runs until $end. $status. The run now holds ${held:-?} GPUs." --force
 }
 

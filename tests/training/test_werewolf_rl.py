@@ -525,3 +525,47 @@ def test_two_werewolves_and_seer_end_to_end_and_logging(tiny_policy):
     assert "out_of_band" in lang and "overlap_rate" in lang
     by_role = batch_role_summary([result], RewardConfig(win_split=1, win_lot_expected=1))
     assert set(by_role) == {"Villager", "Seer", "Werewolf"}
+
+
+def test_system_tags_wrap_only_game_system_facts(tiny_policy):
+    """Game-system facts/prompts are wrapped in <system> ... </system> by default;
+    player intros/openers/ballots are not; --system_tag '' disables wrapping."""
+    tok = WordTokenizer(512)
+    args = game_args(
+        num_players=7, num_werewolves=2, seer=True,
+        werewolves_win="parity", max_days=2, max_discussion_columns=16,
+    )
+    with torch.no_grad():
+        res = game_mod.play_game(
+            tiny_policy, tok, args, 5, record=False, log=lambda *a: None,
+            name_pool=["Alpha", "Bravo", "Carmen", "Delta", "Echo", "Faye", "Grace"],
+        )
+    # Role cards wrapped
+    assert all(c.startswith("<system> ") and c.endswith(" </system>") for c in res["role_cards"])
+    day1 = res["phases"][0]
+    assert day1["vote_prompt"].startswith("<system> ") and day1["vote_prompt"].endswith(" </system>")
+    assert day1["result_text"].startswith("<system> ") and day1["result_text"].endswith(" </system>")
+    # Day 1 opening is player-spoken, not system-wrapped
+    assert not day1["opening"].startswith("<system>")
+    # Night prompts and Seer result wrapped
+    night1 = next((p for p in res["phases"] if p["phase"] == "night"), None)
+    assert night1 is not None
+    assert night1["prompt"].startswith("<system> ") and night1["prompt"].endswith(" </system>")
+    if night1["seer"] is not None:
+        assert night1["seer"]["prompt"].startswith("<system> ") and night1["seer"]["prompt"].endswith(" </system>")
+        assert night1["seer"]["info"].startswith("<system> ") and night1["seer"]["info"].endswith(" </system>")
+    # Day 2 death announcement wrapped, followed by unwrapped opener
+    day2 = next((p for p in res["phases"] if p["phase"] == "day" and p["day"] == 2), None)
+    if day2 is not None:
+        assert day2["opening"].startswith("<system> ") and f" </system> {args.opener}" in day2["opening"]
+
+    # Empty system_tag disables wrapping cleanly
+    args_off = game_args(num_players=4, max_days=1, max_discussion_columns=8, system_tag="")
+    with torch.no_grad():
+        res_off = game_mod.play_game(
+            tiny_policy, tok, args_off, 5, record=False, log=lambda *a: None,
+            name_pool=["Alpha", "Bravo", "Carmen", "Delta"],
+        )
+    assert all("<system>" not in c for c in res_off["role_cards"])
+    assert "<system>" not in res_off["phases"][0]["vote_prompt"]
+    assert "<system>" not in res_off["phases"][0]["result_text"]

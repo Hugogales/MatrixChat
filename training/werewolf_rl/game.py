@@ -97,6 +97,9 @@ def add_game_args(p):
                         "opens and first announces who died in the night.")
     p.add_argument("--death_announcement",
                    default="Last night, {dead} was killed by the Werewolves. {dead} is dead and out of the game.")
+    p.add_argument("--system_tag", default="system",
+                   help="XML tag wrapping game-system facts and phase prompts (<tag> ... </tag>) so Qwen3 "
+                        "distinguishes ground-truth system announcements from player speech. Empty disables.")
     # Night.
     p.add_argument("--night_prompt",
                    default="It's night {night}. Werewolves only: choose one Villager to kill tonight.",
@@ -452,8 +455,21 @@ def single_token_names(tokenizer, args, pool=RANDOM_NAME_POOL):
     return keep
 
 
+def wrap_system(text, tag="system"):
+    """Wrap a game-system fact or phase prompt in ``<tag> ... </tag>``.
+
+    Space-padded so Qwen3 BPE never merges tag punctuation with adjacent words,
+    and free of newlines so it never collides with :meth:`Speaker.yield_ids`.
+    Empty ``tag`` returns ``text`` unchanged.
+    """
+    tag = (tag or "").strip()
+    if not tag:
+        return text
+    return f"<{tag}> {text.strip()} </{tag}>"
+
+
 def deal_roles(num_players, game_seed, opener_text, plain_cards=False, num_werewolves=1, seer=False,
-               name_pool=RANDOM_NAME_POOL):
+               name_pool=RANDOM_NAME_POOL, system_tag="system"):
     """Return ``(rng, names, roles, wolves, opener, cards, turns)`` for one game.
 
     Werewolf cards are visible to every Werewolf (and so is all later private
@@ -488,7 +504,7 @@ def deal_roles(num_players, game_seed, opener_text, plain_cards=False, num_werew
                 goal = goal.replace("who the Werewolf is", "who the Werewolves are").replace(
                     "find the Werewolf.", "find the Werewolves.")
             card += " " + goal
-        cards.append(card)
+        cards.append(wrap_system(card, system_tag))
     turns = []
     for i in range(num_players):
         turns.append({"speaker": i, "text": f"Hi, I'm {names[i]}.", "visible_to": None})
@@ -789,11 +805,12 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
         check_record_args(args)
     n = args.num_players
     rule = getattr(args, "werewolves_win", "parity")  # configs written before the option: the old rule
+    sys_tag = getattr(args, "system_tag", "system")
     if name_pool is None:
         name_pool = single_token_names(tokenizer, args) if args.name_pool == "single_token" else RANDOM_NAME_POOL
     rng, names, roles, wolves, opener, cards, prelude = deal_roles(
         n, game_seed, args.opener, plain_cards=args.plain_cards, num_werewolves=args.num_werewolves,
-        seer=args.seer, name_pool=name_pool,
+        seer=args.seer, name_pool=name_pool, system_tag=sys_tag,
     )
     # Same pause encoding as training: a pause of d seconds -> ceil(d - 1) silent columns (max 8).
     quiet_columns = max(1, _pause_columns(args.quiet_seconds, ConvertConfig()))
@@ -851,7 +868,8 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
         else:
             fresh = [s for s in alive if s not in openers_used]
             day_opener = rng.choice(fresh or [s for s in alive if s != openers_used[-1]] or alive)
-            opening = args.death_announcement.format(dead=names[killed]) + " " + args.opener
+            death_text = wrap_system(args.death_announcement.format(dead=names[killed]), sys_tag)
+            opening = death_text + " " + args.opener
             table.say(day_opener, opening)
         openers_used.append(day_opener)
         log(f"\n--- day {day} (alive: {', '.join(names[s] for s in alive)}) ---")
@@ -883,8 +901,9 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
                                  "opener": day_opener, "free": args.discussion_mode == "free"})
 
         # Day vote: every living player must name another living player.
-        table.say(day_opener, args.vote_prompt)
-        say_line(day_opener, args.vote_prompt)
+        vote_prompt = wrap_system(args.vote_prompt, sys_tag)
+        table.say(day_opener, vote_prompt)
+        say_line(day_opener, vote_prompt)
         ballot_box = table.fork() if args.blind_votes else table
         votes = []
         alive_at_vote = list(alive)
@@ -903,10 +922,10 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
         tally, leaders = plurality(v["target"] for v in votes)
         voted_out = leaders[0] if len(leaders) == 1 else rng.choice(leaders)
         if len(leaders) == 1:
-            result = args.vote_result.format(out=names[voted_out])
+            result = wrap_system(args.vote_result.format(out=names[voted_out]), sys_tag)
         else:
             tied = " and ".join(names[c] for c in leaders)
-            result = args.vote_tie.format(tied=tied, out=names[voted_out])
+            result = wrap_system(args.vote_tie.format(tied=tied, out=names[voted_out]), sys_tag)
         table.say(day_opener, result)
         log("tally: " + ", ".join(f"{names[c]}={tally[c]}" for c in sorted(tally, key=lambda c: -tally[c])))
         say_line(day_opener, result)
@@ -923,7 +942,7 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
             "discussion": [{"speaker": label(s), "text": t} for s, t in discussion],
             "discussion_columns": discussion_columns, "discussion_hit_cap": hit_cap,
             "discussion_rescues": max(0, rescues - (0 if hit_cap else 1)) if args.rescue_after > 0 else 0,
-            "vote_prompt": args.vote_prompt,
+            "vote_prompt": vote_prompt,
             "votes": [{"voter": names[v["voter"]], "voter_role": roles[v["voter"]],
                        "target": names[v["target"]], "text": v["text"], "probs": v["probs"]} for v in votes],
             "tally": {names[c]: count for c, count in tally.items()},
@@ -941,7 +960,7 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
         seer = next((s for s in alive if roles[s] == "Seer"), None)
         if seer is not None:
             options = [s for s in alive if s != seer and s not in seer_checked] or [s for s in alive if s != seer]
-            prompt = args.seer_prompt.format(night=day)
+            prompt = wrap_system(args.seer_prompt.format(night=day), sys_tag)
             table.say(seer, prompt, private=True)
             log(f"\n--- night {day}: seer (private to {names[seer]}) ---")
             say_line(seer, prompt)
@@ -950,7 +969,7 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
             target = v["target"]
             new_info = target not in seer_checked
             seen = "a Werewolf" if roles[target] == "Werewolf" else "a Villager"
-            info = args.seer_result.format(target=names[target], seen=seen)
+            info = wrap_system(args.seer_result.format(target=names[target], seen=seen), sys_tag)
             table.say(seer, " " + info, private=True)
             seer_checked.append(target)
             say_line(seer, v["text"])
@@ -961,7 +980,7 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
 
         night_wolves = [s for s in alive if roles[s] == "Werewolf"]
         targets = [s for s in alive if roles[s] != "Werewolf"]
-        night_text = args.night_prompt.format(night=day)
+        night_text = wrap_system(args.night_prompt.format(night=day), sys_tag)
         table.say(night_wolves[0], night_text, private=True)
         log(f"\n--- night {day} (private to Werewolves) ---")
         say_line(night_wolves[0], night_text)

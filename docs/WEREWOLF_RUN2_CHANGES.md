@@ -29,6 +29,7 @@ Files: `training/werewolf_rl/game.py`, `training/werewolf_rl/rewards.py`.
 | Active Werewolf vote reward | built-in | +1 for voting Village/Seer, −1 for voting the partner Werewolf (previously always 0 with 1 Werewolf). |
 | Zero-sum win split | `--win_split 1` | Each team splits ±1 (Werewolves ±0.5 each, Village ±0.2 each); table sums to 0. |
 | Lot-draw expectation | `--win_lot_expected 1` | Tie-break lot finishes score the expected outcome across tied draws (50/50 flip → 0) instead of rewarding luck. |
+| System-fact XML tags | `--system_tag system` (default) | Wraps all ground-truth game-system facts & phase prompts (role cards, night death announcements, vote prompts/results, Seer prompt/result, Werewolf night prompt) in space-padded `<system> ... </system>` tags so Qwen3-4B-Instruct separates verified game facts from player speech without triggering `<\|im_end\|>` EOS or newline yield tokens (`""` disables). |
 
 ---
 

@@ -56,6 +56,12 @@ class RewardConfig:
     # Pillar 2 internal split (plan section 4.2).
     w_suspicion: float = 0.50
     w_vote: float = 0.50
+    # Pillar 3 (ints, not bools, so they work as CLI flags).
+    # 1 = each team splits its +-1 across its members, so S_win sums to 0 over the table.
+    win_split: int = 0
+    # 1 = a game decided by a lot drawn at its final vote scores the expected outcome over
+    # the tied draws instead of the realized one (a pure coin flip scores 0).
+    win_lot_expected: int = 0
 
 
 # ----------------------------------------------------------------------------
@@ -97,13 +103,46 @@ def round_rewards(events, cfg: RewardConfig):
     return out
 
 
-def game_rewards(events):
-    """S_win per seat: +1 if the seat's team won, -1 if it lost, 0 if nobody won."""
+def _team(role):
+    return "Werewolves" if role == "Werewolf" else "Village"
+
+
+def lot_win_probabilities(events):
+    """``{team: P(win)}`` over the tied draws when the game's final vote was settled by lot
+    and every possible draw would have ended the game; None otherwise (the realized
+    outcome stands, e.g. when another draw would have let the game go on)."""
+    from .game import check_winner
+
+    days = events.get("days") or []
+    if not days or events.get("winner") is None or not days[-1].get("tied"):
+        return None
+    last = days[-1]
+    if events.get("nights") and events["nights"][-1].get("night", 0) >= last["day"]:
+        return None  # the game ended after a later night, not at this vote
+    rule = events.get("werewolves_win", "all_dead")
+    outcomes = [check_winner([s for s in last["alive"] if s != c], events["roles"], rule) for c in last["tied"]]
+    if any(w is None for w in outcomes):
+        return None
+    return {team: outcomes.count(team) / len(outcomes) for team in ("Village", "Werewolves")}
+
+
+def game_rewards(events, cfg: RewardConfig | None = None):
+    """S_win per seat: +1 if the seat's team won, -1 if it lost, 0 if nobody won.
+
+    ``cfg.win_lot_expected`` replaces a lot-decided outcome by its expectation;
+    ``cfg.win_split`` divides each seat's value by its team's size.
+    """
+    cfg = cfg or RewardConfig()
     winner = events["winner"]
+    probs = lot_win_probabilities(events) if cfg.win_lot_expected else None
+    if probs is None:
+        probs = {} if winner is None else {winner: 1.0}
+    teams = [_team(role) for role in events["roles"]]
     out = []
-    for role in events["roles"]:
-        team = "Werewolves" if role == "Werewolf" else "Village"
-        out.append(0.0 if winner is None else (1.0 if team == winner else -1.0))
+    for team in teams:
+        other = "Village" if team == "Werewolves" else "Werewolves"
+        s = probs.get(team, 0.0) - probs.get(other, 0.0)
+        out.append(s / teams.count(team) if cfg.win_split else s)
     return out
 
 
@@ -114,7 +153,7 @@ def turn_step_rewards(turns, events, cfg: RewardConfig):
     lands on the agent's last turn of the game (plan section 5.2).
     """
     rounds = round_rewards(events, cfg)
-    wins = game_rewards(events)
+    wins = game_rewards(events, cfg)
     r_round = [0.0] * len(turns)
     r_game = [0.0] * len(turns)
     last_in_round, last_overall = {}, {}

@@ -14,9 +14,20 @@ def default_tap_layers(num_layers):
     return tuple(sorted({max(1, round(num_layers * k / 4)) for k in (1, 2, 3, 4)}))
 
 
+NUM_ROLES = 3  # Villager, Seer, Werewolf (game.ROLES)
+
+
 def game_feature_dim(max_agents):
-    """round_norm, alive_ratio, phase one-hot (4), alive mask (max_agents)."""
-    return 2 + 4 + max_agents
+    """round_norm, alive_ratio, phase one-hot (4), alive mask (max_agents), own role one-hot (NUM_ROLES)."""
+    return 2 + 4 + max_agents + NUM_ROLES
+
+
+def explained_variance(pred, target):
+    """``1 - Var(target - pred) / Var(target)``; None when the target has no variance."""
+    var = float(target.var(unbiased=False)) if target.numel() > 1 else 0.0
+    if var < 1e-8:
+        return None
+    return 1.0 - float((target - pred).var(unbiased=False)) / var
 
 
 class MultiLayerResidualCritic(nn.Module):

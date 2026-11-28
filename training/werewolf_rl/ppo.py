@@ -26,8 +26,10 @@ import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from .critic import game_feature_dim
-from .game import PHASE_IDS, ROLE_IDS, TURN_PHASE
+from .critic import NUM_ROLES, game_feature_dim
+from .game import PHASE_IDS, ROLE_IDS, ROLES, TURN_PHASE
+
+assert len(ROLES) == NUM_ROLES, "critic.NUM_ROLES must match game.ROLES"
 from .rewards import RewardConfig, floor_states, text_penalty_targets, turn_step_rewards, vote_score
 
 
@@ -135,6 +137,7 @@ def prepare_game(result, tokenizer_exempt, reward_cfg: RewardConfig, max_agents,
         feat[i, 2 + PHASE_IDS[TURN_PHASE[turn["kind"]]]] = 1.0
         for seat in turn["alive"]:
             feat[i, 6 + seat] = 1.0
+        feat[i, 6 + max_agents + ROLE_IDS[roles[turn["agent"]]]] = 1.0
     agent_turns = [[] for _ in range(num_agents)]
     for i in sorted(range(len(turns)), key=lambda j: turns[j]["start"]):
         agent_turns[turns[i]["agent"]].append(i)
@@ -316,16 +319,19 @@ def game_losses(g: GameBatch, cur, old, ref, adv, reward_cfg: RewardConfig, loss
     stats["clip_frac"] = float(((ratio - 1).abs() > loss_cfg.clip_eps).float().sum())
     stats["approx_kl_old"] = float((prev - new).detach().sum())
 
-    # KL to the reference (k3 estimator on the sampled actions).
-    if loss_cfg.kl_on_speak:
-        ref_lp = torch.cat([ref["tok_logp"], ref["spk_logp"], ref["ch_logp"]]).detach()
-        cur_lp, kl_count = new, norm["actions"]
-    else:
-        ref_lp = torch.cat([ref["tok_logp"], ref["ch_logp"]]).detach()
-        cur_lp, kl_count = torch.cat([cur["tok_logp"], cur["ch_logp"]]), norm["actions"] - norm["speaks"]
-    log_ratio = ref_lp - cur_lp
-    kl = (torch.exp(log_ratio) - log_ratio - 1).sum() / max(kl_count, 1)
-    stats["kl_ref"] = float(kl.detach() * max(kl_count, 1))
+    # KL to the reference (k3 estimator on the sampled actions). ``ref`` is None when the
+    # reference pass was skipped (beta_kl = 0 and not a KL-logging step).
+    kl = new.new_zeros(())
+    if ref is not None:
+        if loss_cfg.kl_on_speak:
+            ref_lp = torch.cat([ref["tok_logp"], ref["spk_logp"], ref["ch_logp"]]).detach()
+            cur_lp, kl_count = new, norm["actions"]
+        else:
+            ref_lp = torch.cat([ref["tok_logp"], ref["ch_logp"]]).detach()
+            cur_lp, kl_count = torch.cat([cur["tok_logp"], cur["ch_logp"]]), norm["actions"] - norm["speaks"]
+        log_ratio = ref_lp - cur_lp
+        kl = (torch.exp(log_ratio) - log_ratio - 1).sum() / max(kl_count, 1)
+        stats["kl_ref"] = float(kl.detach() * max(kl_count, 1))
 
     # Pillar 1: floor penalties on speak decisions + text unlikelihood on tokens.
     if g.spk_act.numel():

@@ -916,7 +916,8 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
         log(f"[god] {names[voted_out]} was a {roles[voted_out]}")
         day_events.append({"day": day, "alive": alive_at_vote,
                            "votes": [[v["voter"], v["target"]] for v in votes],
-                           "voted_out": voted_out, "tie": len(leaders) > 1})
+                           "voted_out": voted_out, "tie": len(leaders) > 1,
+                           "tied": list(leaders) if len(leaders) > 1 else None})
         phases.append({
             "phase": "day", "day": day, "opener": names[day_opener], "opening": opening,
             "discussion": [{"speaker": label(s), "text": t} for s, t in discussion],
@@ -1011,7 +1012,7 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
         "matrix_columns": table.seq_len,
         "events": {"days": day_events, "nights": night_events, "deaths": deaths,
                    "discussion_spans": discussion_spans, "num_players": n,
-                   "roles": roles, "winner": winner, "names": names},
+                   "roles": roles, "winner": winner, "names": names, "werewolves_win": rule},
     }
     if record:
         input_ids, activity, private = table.matrix()

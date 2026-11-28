@@ -280,6 +280,9 @@ def test_leader_and_helper_share_a_step(two_trainers, monkeypatch):
     assert sorted(row["trainers"]) == sorted([leader.wid, helper.wid])       # both trained
     assert [e["epoch"] for e in row["epochs"]] == [0, 1]
     assert row["epochs"][0]["approx_kl_old"] == pytest.approx(0.0, abs=1e-5)  # epoch 0: ratio exactly 1
+    assert row["critic_warmup"] is False
+    assert row["critic"]["loss"] == row["epochs"][-1]["critic_loss"]
+    assert {"ev_round", "ev_game", "ev_round_by_role", "ev_game_by_role"} <= set(row["critic"])
     state = torch.load(os.path.join(paths["learner"], "step_000001", "rl_state.pt"), weights_only=False)
     assert state["step"] == 1 and state["version"] == 1
     # The published weights are the leader's updated weights, and they moved away from the start.
@@ -301,6 +304,27 @@ def test_leader_and_helper_share_a_step(two_trainers, monkeypatch):
         torch.testing.assert_close(successor.params[n].detach(), t)
     successor.release_lease()
     successor.hb.stop()
+
+
+def test_critic_warmup_step_trains_only_the_critic(two_trainers, monkeypatch):
+    run, make, logs = two_trainers
+    leader, helper = make("A"), make("B")
+    leader.args.critic_warmup_steps = helper.args.critic_warmup_steps = 1
+    leader.args.beta_kl = helper.args.beta_kl = 0.0
+    real_release = cont.release_claim
+
+    def release_then_stop(run_dir, *a, **kw):
+        real_release(run_dir, *a, **kw)
+        open(os.path.join(run_dir, "STOP"), "w").close()
+
+    monkeypatch.setattr(cont, "release_claim", release_then_stop)
+    _run_in_threads(run, leader, helper)
+    row = json.loads(open(os.path.join(cont.run_paths(run)["learner"], "metrics.jsonl")).read().splitlines()[0])
+    assert row["critic_warmup"] is True and row["policy_version"] == 0
+    assert [e["epoch"] for e in row["epochs"]] == [0, 1] and row["critic"]["loss"] is not None
+    assert cont.latest_version(run) == 0                        # nothing new published
+    for n, t in leader.params.items():                          # the policy did not move
+        torch.testing.assert_close(t.detach(), leader.sft_state[n])
 
 
 def test_lost_helper_share_is_reassigned(two_trainers, monkeypatch):

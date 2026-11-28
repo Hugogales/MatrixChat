@@ -47,10 +47,11 @@ import torch.nn.functional as F
 
 from . import continuous as cont
 from .core import (
-    SwapParams, disable_dropout, epoch_summary, load_rl_state, mix_advantages, optimizer_groups, reference_state,
-    save_checkpoint, set_trainable, turn_advantages,
+    SwapParams, disable_dropout, epoch_summary, in_critic_warmup, load_rl_state, mix_advantages, needs_reference,
+    optimizer_groups, reference_state, save_checkpoint, set_trainable, turn_advantages,
 )
-from .critic import MultiLayerResidualCritic, RoleConditionedEMA, default_tap_layers
+from .critic import MultiLayerResidualCritic, RoleConditionedEMA, default_tap_layers, explained_variance
+from .game import ROLES
 from .ppo import LossConfig, SamplingConfig, evaluate_game, game_losses, prepare_game, vote_advantages
 from .rewards import RewardConfig, exempt_token_ids
 
@@ -371,18 +372,21 @@ class TrainerWorker:
                 tg = time.time()
                 g = self.game(step, i)
                 self.timing["games"] += time.time() - tg
+                ref = None
                 with torch.no_grad(), self.autocast():
                     old = evaluate_game(self.model, g, self.scfg, tap_layers=self.tap_layers,
                                         chunk=self.args.token_chunk)
-                    with SwapParams(self.model, self.ref_state):
-                        ref = evaluate_game(self.model, g, self.scfg, chunk=self.args.token_chunk)
+                    if needs_reference(self.args, step):
+                        with SwapParams(self.model, self.ref_state):
+                            ref = evaluate_game(self.model, g, self.scfg, chunk=self.args.token_chunk)
                 mism = [(old[k] - ro).abs() for k, ro in (("tok_logp", g.tok_logp_rollout),
                                                           ("spk_logp", g.spk_logp_rollout),
                                                           ("ch_logp", g.ch_logp_rollout)) if ro.numel()]
                 mism = torch.cat(mism) if mism else torch.zeros(1, device=self.device)
                 prep = {"worker": self.wid,
                         "old": {k: old[k].float().cpu() for k in ("tok_logp", "spk_logp", "ch_logp", "cand_logp")},
-                        "ref": {k: ref[k].float().cpu() for k in ("tok_logp", "spk_logp", "ch_logp")},
+                        "ref": None if ref is None else {k: ref[k].float().cpu()
+                                                         for k in ("tok_logp", "spk_logp", "ch_logp")},
                         "hidden": old["hidden"][0].to(torch.float16).cpu(),
                         "mismatch": [float(mism.max()), float(mism.sum()), mism.numel()]}
                 ts = time.time()
@@ -420,7 +424,7 @@ class TrainerWorker:
                 prep = self._prep(step, i)
                 adv = torch.load(os.path.join(self.step_dir(step), f"adv_{i}.pt"), map_location="cpu")
                 self.timing["games"] += time.time() - tg
-                dev = lambda d: {k: v.to(self.device) for k, v in d.items()}  # noqa: E731
+                dev = lambda d: None if d is None else {k: v.to(self.device) for k, v in d.items()}  # noqa: E731
                 with self.autocast():
                     cur = evaluate_game(self.model, g, self.scfg, chunk=self.args.token_chunk)
                     loss, stats = game_losses(g, cur, dev(prep["old"]), dev(prep["ref"]), dev(adv),
@@ -666,6 +670,27 @@ class Leader:
                 time.sleep(min(self.w.poll, 1.0))
         return done, reassigned
 
+    # ------------------------------------------------------------------ critic
+    def _critic_loss(self, hidden, feats, targets, norm):
+        self.critic.train()
+        delta = self.args.huber_delta
+        return sum(
+            F.huber_loss(vr, tgt[:, 0], reduction="sum", delta=delta)
+            + F.huber_loss(vg, tgt[:, 1], reduction="sum", delta=delta)
+            for (vr, vg), tgt in ((self.critic(h, f), tgt) for h, f, tgt in zip(hidden, feats, targets))
+        ) / norm["turns"]
+
+    @staticmethod
+    def _critic_fit(values, targets, roles):
+        """Explained variance of the pre-update critic, per head, overall and per role."""
+        fit = {}
+        for s, head in enumerate(("round", "game")):
+            fit[f"ev_{head}"] = explained_variance(values[:, s], targets[:, s])
+            fit[f"ev_{head}_by_role"] = {
+                role: explained_variance(values[roles == r, s], targets[roles == r, s])
+                for r, role in enumerate(ROLES) if bool((roles == r).any())}
+        return fit
+
     # ------------------------------------------------------------------ one step
     def train_step(self, paths):
         args, w = self.args, self.w
@@ -698,7 +723,7 @@ class Leader:
         self.critic.eval()
         hidden = [p["hidden"].to(w.device).float() for p in preps]
         feats = [g.turn_features.to(w.device) for g in games]
-        raw, targets, roles = [], [], []
+        raw, targets, roles, values = [], [], [], []
         with torch.no_grad():
             for g, h, f in zip(games, hidden, feats):
                 v_round, v_game = self.critic(h, f)
@@ -706,6 +731,8 @@ class Leader:
                 raw.append(adv)
                 targets.append(tgt.to(w.device))
                 roles.append(g.turn_role)
+                values.append(torch.stack([v_round, v_game], dim=1).float().cpu())
+        critic_fit = self._critic_fit(torch.cat(values), torch.cat([t.cpu() for t in targets]), torch.cat(roles))
         normed = self.ema.normalize_and_update(torch.cat(raw).to(w.device), torch.cat(roles).to(w.device)).cpu()
         offset = 0
         for i, (g, prep) in enumerate(zip(games, preps)):
@@ -722,7 +749,8 @@ class Leader:
         # 3. PPO epochs: workers send gradients, the leader sums and steps.
         owner = {i: preps[i]["worker"] for i in range(n)}
         epoch_stats = []
-        for epoch in range(args.ppo_epochs):
+        warmup = in_critic_warmup(args, step)
+        for epoch in range(args.ppo_epochs if not warmup else 0):
             w._set_lease(phase=f"epoch{epoch}")
             alive = set(self._workers())
             by_worker = {}
@@ -744,12 +772,7 @@ class Leader:
                     totals[k] = totals.get(k, 0.0) + v
                 for i in task["games"]:
                     owner[i] = task["worker"]
-            self.critic.train()
-            critic_loss = sum(
-                F.huber_loss(vr, tgt[:, 0], reduction="sum", delta=args.huber_delta)
-                + F.huber_loss(vg, tgt[:, 1], reduction="sum", delta=args.huber_delta)
-                for (vr, vg), tgt in ((self.critic(h, f), tgt) for h, f, tgt in zip(hidden, feats, targets))
-            ) / norm["turns"]
+            critic_loss = self._critic_loss(hidden, feats, targets, norm)
             critic_loss.backward()
             grad_norm = float(torch.nn.utils.clip_grad_norm_(list(w.params.values()), args.max_grad_norm))
             torch.nn.utils.clip_grad_norm_(list(self.critic.parameters()), args.max_grad_norm)
@@ -764,12 +787,22 @@ class Leader:
                 weights = {"kind": "e", "id": f"{step}_{epoch + 1}", "path": path}
                 w.loaded = ("e", weights["id"])
             phases[f"epoch{epoch}_update"], mark = time.time() - mark, time.time()
+        if warmup:  # critic only: no policy gradients, the policy (and its version) stays as it is
+            for epoch in range(args.ppo_epochs):
+                self.optimizer.zero_grad(set_to_none=True)
+                critic_loss = self._critic_loss(hidden, feats, targets, norm)
+                critic_loss.backward()
+                torch.nn.utils.clip_grad_norm_(list(self.critic.parameters()), args.max_grad_norm)
+                self.optimizer.step()
+                epoch_stats.append({"epoch": epoch, "critic_loss": float(critic_loss.detach())})
+            phases["critic_warmup"], mark = time.time() - mark, time.time()
 
         # 4. publish, archive the games, checkpoint, log.
-        self.version += 1
         self.step = step
-        cont.publish_weights(self.run_dir, w.model, self.version)
-        w.loaded = ("v", self.version)
+        if not warmup:
+            self.version += 1
+            cont.publish_weights(self.run_dir, w.model, self.version)
+            w.loaded = ("v", self.version)
         cont.release_claim(self.run_dir, paths, args.keep_rollouts)
         if args.save_every <= 1 or step % args.save_every == 0:  # 0 behaves like 1: handover needs a checkpoint
             seconds = save_checkpoint(os.path.join(self.learner_dir, f"step_{step:06d}"), w.model, self.critic,
@@ -780,7 +813,9 @@ class Leader:
         cont.record_time(self.run_dir, "learner_step", time.time() - t0, step=step)
         mism = [p["mismatch"] for p in preps]
         record = {
-            "step": step, "policy_version": self.version - 1, "games": n,
+            "step": step, "policy_version": self.version - (0 if warmup else 1), "games": n,
+            "critic_warmup": warmup,
+            "critic": {"loss": epoch_stats[-1]["critic_loss"] if epoch_stats else None, **critic_fit},
             "game_versions": sorted({r.get("pool_meta", {}).get("version", -1) for r in results}),
             "game_players": sorted({r.get("pool_meta", {}).get("gpu", "?") for r in results}),
             "trainers": sorted({t for t in owner.values()}), "reassigned_tasks": reassigned,

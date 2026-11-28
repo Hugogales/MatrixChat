@@ -47,8 +47,8 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from training.werewolf_rl.core import (  # noqa: E402
-    SwapParams, add_rl_args, disable_dropout, epoch_summary, load_rl_state, mix_advantages, optimizer_groups,
-    pick_dtype, reference_state, save_checkpoint, set_trainable, turn_advantages,
+    SwapParams, add_rl_args, disable_dropout, epoch_summary, in_critic_warmup, load_rl_state, mix_advantages,
+    needs_reference, optimizer_groups, pick_dtype, reference_state, save_checkpoint, set_trainable, turn_advantages,
 )
 from training.werewolf_rl.critic import (  # noqa: E402
     MultiLayerResidualCritic, RoleConditionedEMA, default_tap_layers,
@@ -230,10 +230,13 @@ def main(argv=None):
                                 ("ch_logp", g.ch_logp_rollout)):
                     if ro.numel():
                         mismatch.append((old[key] - ro).abs())
-            with SwapParams(model, ref_state):
-                for g in games:
-                    ref = evaluate_game(model, g, scfg, chunk=args.token_chunk)
-                    refs.append({k: ref[k] for k in ("tok_logp", "spk_logp", "ch_logp")})
+            if needs_reference(args, step + 1):
+                with SwapParams(model, ref_state):
+                    for g in games:
+                        ref = evaluate_game(model, g, scfg, chunk=args.token_chunk)
+                        refs.append({k: ref[k] for k in ("tok_logp", "spk_logp", "ch_logp")})
+            else:
+                refs = [None] * len(games)
         mismatch = torch.cat(mismatch) if mismatch else torch.zeros(1, device=device)
 
         # ---- 3. Advantages ----
@@ -267,14 +270,18 @@ def main(argv=None):
 
         # ---- 4. PPO epochs ----
         epoch_stats = []
+        warmup = in_critic_warmup(args, step + 1)  # critic only, the policy stays frozen
         for epoch in range(args.ppo_epochs):
             optimizer.zero_grad(set_to_none=True)
             critic.train()
             stats_sum = {}
             for g, old, ref, pg in zip(games, olds, refs, per_game):
                 with autocast:
-                    cur = evaluate_game(model, g, scfg, chunk=args.token_chunk)
-                    loss, stats = game_losses(g, cur, old, ref, pg, reward_cfg, loss_cfg, norm)
+                    if warmup:
+                        cur, loss, stats = None, torch.zeros((), device=device), {}
+                    else:
+                        cur = evaluate_game(model, g, scfg, chunk=args.token_chunk)
+                        loss, stats = game_losses(g, cur, old, ref, pg, reward_cfg, loss_cfg, norm)
                     v_round, v_game = critic(old["hidden"][0].float(), g.turn_features)
                     critic_loss = (F.huber_loss(v_round, pg["targets"][:, 0], reduction="sum", delta=args.huber_delta)
                                    + F.huber_loss(v_game, pg["targets"][:, 1], reduction="sum",
@@ -313,7 +320,7 @@ def main(argv=None):
         all_rows = [row for rows in all_gather_objects(game_rows) for row in rows]
         mm = all_sum([float(mismatch.max()), float(mismatch.mean())], device)
         record = {
-            "step": step + 1, "games": len(all_rows),
+            "step": step + 1, "games": len(all_rows), "critic_warmup": warmup,
             "village_win_rate": sum(r["winner"] == "Village" for r in all_rows) / len(all_rows),
             "mean_days": sum(r["days"] for r in all_rows) / len(all_rows),
             "mean_columns": sum(r["columns"] for r in all_rows) / len(all_rows),

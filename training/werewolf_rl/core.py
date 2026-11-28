@@ -36,6 +36,11 @@ def add_rl_args(p):
     p.add_argument("--lambda_ppo", type=float, default=0.25)
     p.add_argument("--beta_kl", type=float, default=0.02)
     p.add_argument("--kl_reference", choices=["sft", "qwen"], default="sft")
+    p.add_argument("--kl_log_every", type=int, default=10,
+                   help="With --beta_kl 0 the reference pass is skipped; still run it every this many steps "
+                        "so KL to the reference is logged as a drift warning (0 = never).")
+    p.add_argument("--critic_warmup_steps", type=int, default=0,
+                   help="First this many steps train only the critic (policy frozen, no new weights published).")
     p.add_argument("--clip_eps", type=float, default=0.2)
     p.add_argument("--w_round_adv", type=float, default=0.5)
     p.add_argument("--w_game_adv", type=float, default=0.5)
@@ -196,6 +201,17 @@ def load_rl_state(path, model, critic, ema, optimizer, scaler=None):
     return state["step"], state.get("version", state["step"])
 
 
+def needs_reference(args, step):
+    """Whether this step needs the reference pass: always when KL is in the loss, else only to log it."""
+    if args.beta_kl > 0:
+        return True
+    return args.kl_log_every > 0 and step % args.kl_log_every == 0
+
+
+def in_critic_warmup(args, step):
+    return step <= args.critic_warmup_steps
+
+
 def turn_advantages(g, v_round, v_game, args):
     """Per-agent turn-level GAE for both heads. Returns ``(adv [U, 2], targets [U, 2])`` on CPU."""
     rr, rg = g.turn_r_round.cpu().tolist(), g.turn_r_game.cpu().tolist()
@@ -224,7 +240,7 @@ def epoch_summary(totals, norm, kl_on_speak):
     return {
         "ppo_clip_frac": totals.get("clip_frac", 0.0) / max(norm["actions"], 1),
         "approx_kl_old": totals.get("approx_kl_old", 0.0) / max(norm["actions"], 1),
-        "kl_ref": totals.get("kl_ref", 0.0) / kl_count,
+        "kl_ref": totals["kl_ref"] / kl_count if "kl_ref" in totals else None,
         "floor_penalty": totals.get("floor", 0.0) / max(norm["speaks"], 1),
         "self_rep": totals.get("self_rep", 0.0) / max(norm["tokens"], 1),
         "echo": totals.get("echo", 0.0) / max(norm["tokens"], 1),

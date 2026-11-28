@@ -12,12 +12,15 @@ import pytest
 import torch
 
 from training.werewolf_rl import game as game_mod
-from training.werewolf_rl.critic import MultiLayerResidualCritic, RoleConditionedEMA, default_tap_layers
+from training.werewolf_rl.core import epoch_summary, in_critic_warmup, needs_reference
+from training.werewolf_rl.critic import (
+    MultiLayerResidualCritic, RoleConditionedEMA, default_tap_layers, explained_variance,
+)
 from training.werewolf_rl.ppo import (
     LossConfig, SamplingConfig, evaluate_game, game_losses, prepare_game, vote_advantages,
 )
 from training.werewolf_rl.rewards import (
-    RewardConfig, discounted_gae, floor_penalty, floor_states, game_rewards, round_rewards,
+    RewardConfig, discounted_gae, floor_penalty, floor_states, game_rewards, lot_win_probabilities, round_rewards,
     turn_step_rewards,
 )
 
@@ -200,6 +203,45 @@ def test_losses_backpropagate_to_policy_and_critic(tiny_policy):
         p.grad = None
 
 
+def test_critic_features_carry_own_role_and_kl_is_optional(tiny_policy):
+    tok = WordTokenizer(512)
+    args, result = play(tiny_policy, tok, num_players=4)
+    g = prepare_game(result, set(), RewardConfig(), max_agents=8, max_rounds=4)
+    roles = result["events"]["roles"]
+    role_block = g.turn_features[:, 6 + 8:]
+    assert role_block.shape[1] == len(game_mod.ROLES)
+    assert torch.equal(role_block.sum(dim=1), torch.ones(g.turn_agent.numel()))
+    assert role_block.argmax(dim=1).tolist() == [game_mod.ROLE_IDS[roles[a]] for a in g.turn_agent.tolist()]
+
+    scfg = SamplingConfig(args.temperature, args.repetition_penalty, len(tok), 1.0, 1.0)
+    with torch.no_grad():
+        old = evaluate_game(tiny_policy, g, scfg)
+        cur = evaluate_game(tiny_policy, g, scfg)
+    adv = {"turn": torch.randn(g.turn_agent.numel()), "vote": vote_advantages(g, old)}
+    norm = {"actions": g.tok_id.numel() + g.spk_act.numel() + g.ch_row.numel(),
+            "speaks": g.spk_act.numel(), "tokens": g.tok_id.numel()}
+    loss, stats = game_losses(g, cur, old, None, adv, RewardConfig(), LossConfig(beta_kl=0.0), norm)
+    assert torch.isfinite(loss)
+    assert "kl_ref" not in stats
+    assert epoch_summary(stats, norm, True)["kl_ref"] is None
+
+
+def test_reference_pass_and_critic_warmup_schedule():
+    args = SimpleNamespace(beta_kl=0.0, kl_log_every=10, critic_warmup_steps=30)
+    assert [s for s in range(1, 31) if needs_reference(args, s)] == [10, 20, 30]
+    assert needs_reference(SimpleNamespace(beta_kl=0.02, kl_log_every=0), 7)
+    assert not needs_reference(SimpleNamespace(beta_kl=0.0, kl_log_every=0), 10)
+    assert in_critic_warmup(args, 30) and not in_critic_warmup(args, 31)
+    assert not in_critic_warmup(SimpleNamespace(critic_warmup_steps=0), 1)
+
+
+def test_explained_variance():
+    target = torch.tensor([0.0, 1.0, 2.0, 3.0])
+    assert explained_variance(target, target) == pytest.approx(1.0)
+    assert explained_variance(torch.full((4,), 1.5), target) == pytest.approx(0.0)
+    assert explained_variance(target, torch.ones(4)) is None
+
+
 def events_fixture():
     roles = ["Werewolf", "Villager", "Seer", "Villager"]
     return {
@@ -220,6 +262,52 @@ def test_round_and_game_rewards():
     assert game_rewards(ev) == [-1.0, 1.0, 1.0, 1.0]
     ev["nights"] = [{"night": 1, "seer": [2, 1, False]}]  # Seer re-checked someone
     assert round_rewards(ev, RewardConfig())[(2, 1)]["s_vote"] == pytest.approx(0.0)
+
+
+def test_werewolf_vote_reward_with_a_partner():
+    roles = ["Werewolf", "Werewolf", "Seer", "Villager", "Villager", "Villager", "Villager"]
+    ev = {"roles": roles, "winner": None, "nights": [],
+          "days": [{"day": 1, "alive": list(range(7)), "votes": [[0, 3], [1, 0], [2, 1]], "voted_out": 0}]}
+    rounds = round_rewards(ev, RewardConfig())
+    assert rounds[(0, 1)]["s_vote"] == 1.0    # Werewolf voted a Villager
+    assert rounds[(1, 1)]["s_vote"] == -1.0   # Werewolf voted its partner
+    assert rounds[(2, 1)]["s_vote"] == 1.0    # Seer voted a Werewolf
+
+
+def test_win_reward_split_by_team_sums_to_zero():
+    roles = ["Werewolf", "Werewolf", "Seer", "Villager", "Villager", "Villager", "Villager"]
+    ev = {"roles": roles, "winner": "Village", "nights": [], "days": []}
+    s = game_rewards(ev, RewardConfig(win_split=1))
+    assert s[:2] == [pytest.approx(-0.5)] * 2 and s[2:] == [pytest.approx(0.2)] * 5
+    assert sum(s) == pytest.approx(0.0)
+    assert game_rewards(ev) == [-1.0, -1.0] + [1.0] * 5   # default unchanged
+
+
+def _lot_game(tied, winner, alive=(0, 3, 4)):
+    roles = ["Werewolf", "Villager", "Seer", "Villager", "Villager"]
+    return {"roles": roles, "winner": winner, "werewolves_win": "parity",
+            "nights": [{"night": 1, "seer": None}],
+            "days": [{"day": 1, "alive": [0, 1, 2, 3, 4], "votes": [], "voted_out": 1, "tied": None},
+                     {"day": 2, "alive": list(alive), "votes": [], "voted_out": tied[0], "tied": list(tied)}]}
+
+
+def test_lot_decided_final_vote_scores_the_expected_outcome():
+    cfg = RewardConfig(win_lot_expected=1)
+    # 1 Werewolf vs 2 Villagers, tie Werewolf/Villager: either draw ends the game (Village / parity).
+    ev = _lot_game(tied=(3, 0), winner="Werewolves")
+    assert lot_win_probabilities(ev) == {"Village": 0.5, "Werewolves": 0.5}
+    assert game_rewards(ev, cfg) == [0.0] * 5                       # a pure coin flip scores 0
+    assert game_rewards(ev) == [1.0, -1.0, -1.0, -1.0, -1.0]        # realized outcome without the flag
+    # Tie between two Villagers: both draws give the Werewolves parity, so the outcome was certain.
+    ev = _lot_game(tied=(3, 4), winner="Werewolves")
+    assert game_rewards(ev, cfg) == [1.0, -1.0, -1.0, -1.0, -1.0]
+    # A draw that would have let the game go on keeps the realized outcome.
+    ev = _lot_game(tied=(0, 3), winner="Village", alive=(0, 2, 3, 4))
+    assert lot_win_probabilities(ev) is None
+    # No tie at the final vote: realized outcome.
+    ev = _lot_game(tied=(3, 0), winner="Werewolves")
+    ev["days"][-1]["tied"] = None
+    assert lot_win_probabilities(ev) is None
 
 
 def test_turn_rewards_land_on_last_turns():

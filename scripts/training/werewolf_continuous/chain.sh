@@ -13,8 +13,9 @@
 #   older than anything other users submit later, so at every 24 h handover it
 #   is first in line for the GPUs this job releases -- and then runs the node
 #   (chain_run_node) until the time limit.
-# chain_run_node: trainer.py on the first TRAIN_GPUS GPUs (default half),
-#   player.py on the rest; a process that fails is restarted up to 3 times.
+# chain_run_node: trainer.py on the first chain_train_gpus GPUs (chains: all by
+#   default; gap jobs: none unless standing in for a chain's trainers), player.py
+#   on the rest; a process that fails is restarted up to 3 times.
 #
 # Holding (main chains; gap chains and HOLD_ON_FAILURE=0 do not): a job never
 # hands its GPUs back before its time limit unless STOP exists. A process that
@@ -192,10 +193,28 @@ _chain_top_up() {
   echo "[chain:$CHAIN_ROLE] $count follow-up job(s) queued (depth $depth)"
 }
 
+# How many of this job's N GPUs train (the first ones; the rest play): TRAIN_GPUS_<role> if set;
+# else gap jobs JOB_TRAIN_GPUS (the keeper sets it: trainers only while standing in for a chain
+# that lacks GPUs, 0 for extra GPUs) and chains TRAIN_GPUS (default all). "all" = N.
+chain_train_gpus() {  # N
+  local n=$1 var="TRAIN_GPUS_${CHAIN_ROLE}" k
+  if [ -n "${!var:-}" ]; then
+    k="${!var}"
+  elif _chain_is_gap; then
+    k="${JOB_TRAIN_GPUS:-0}"
+  else
+    k="${TRAIN_GPUS:-all}"
+  fi
+  [ "$k" = all ] && k=$n
+  [[ "$k" =~ ^[0-9]+$ ]] || k=0
+  [ "$k" -gt "$n" ] && k=$n
+  echo "$k"
+}
+
 chain_run_node() {
   local devs ntrain i pids=() pid status=0
   IFS=, read -ra devs <<< "${CUDA_VISIBLE_DEVICES:-0}"
-  ntrain="${TRAIN_GPUS:-$(( ${#devs[@]} / 2 ))}"
+  ntrain="$(chain_train_gpus "${#devs[@]}")"
   echo "[main] GPUs ${devs[*]}: first $ntrain train, the rest play"
   for i in "${!devs[@]}"; do
     if [ "$i" -lt "$ntrain" ]; then _chain_slot train "$i" "${devs[$i]}" & else _chain_slot play "$i" "${devs[$i]}" & fi

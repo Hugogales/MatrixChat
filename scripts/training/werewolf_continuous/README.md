@@ -55,16 +55,23 @@ separate run in its own directory.
 
 | Job name | Default resources | What runs on it |
 |---|---|---|
-| `wwc-<RUN>-h100` | 4× H100 on `dgxh100` (chain) | GPUs 0–1: trainers, GPUs 2–3: game players |
-| `wwc-<RUN>-v100` | 8× V100 on `dgx` (chain) | GPUs 0–3: trainers, GPUs 4–7: game players |
-| `wwc-<RUN>-v100b` | 4× V100 on `dgx` (chain) | GPUs 0–1: trainers, GPUs 2–3: game players |
-| `wwc-<RUN>-gap1` | whatever is free (keeper) | half trainers, half players (a 1-GPU gap job plays) |
+| `wwc-<RUN>-h100` | 2× H100 on `dgxh100` (chain) | both GPUs: trainers |
+| `wwc-<RUN>-gap1..3` | whatever is free on `dgxh100`/`dgx` (keeper, one node each) | game players only |
 
-Each chain is one running job plus `CHAIN_DEPTH` (14) follow-up jobs already in
+The chain is one running job plus `CHAIN_DEPTH` (14) follow-up jobs already in
 the queue (2.3), and a chain job never gives its GPUs back before its time
-limit, even when something breaks (2.3, "Holding"). Rosie's interactive QOS runs at most **4 jobs per user** at
-once, so 3 chains leave one slot, which the keeper uses for a gap job while
-the chains are short of their GPUs (2.4).
+limit, even when something breaks (2.3, "Holding"). Those 2 H100 trainers are
+all the run keeps for itself. Rosie's interactive QOS runs at most **4 jobs per
+user** at once, so the chain leaves three slots: gap jobs take every other free
+GPU (H100 holes first, by work per GPU) and run players on it. A gap job gives
+its GPUs back within 30 s when another user's waiting job would fit in them,
+and its queued follow-up is cancelled (2.4). While the trainer chain itself is
+still waiting, a gap job on `dgxh100` stands in for its missing trainers; once
+the chain starts, that gap job is replaced by a players-only one.
+
+Older layouts still work, e.g. `CHAINS="h100:dgxh100:2 v100:dgx:4" TRAIN_GPUS_v100=0`
+keeps 4 V100 players that never yield (`TRAIN_GPUS`/`TRAIN_GPUS_<role>` set how many of
+a chain's GPUs train; the default is all of them).
 
 ### Smoke test on the teaching T4s
 
@@ -216,15 +223,15 @@ This is how the H100 chain runs while such a booking lasts:
   are about 7 h old when they start, not 14 days.
 
 **Extra GPUs beyond the targets** (`EXTRA_GPU_PARTITIONS`, default `dgxh100,dgx`: H100 and
-V100). When every chain holds its target, the keeper puts the free job slot (Rosie allows 4
-running jobs per user; the 3 chains use 3) to work as an **extra** job:
-* it takes all free GPUs on one node of an extra partition, but not on a partition where a
-  waiting job of another user could use the free GPUs;
-* there is one slot, so when both partitions have free GPUs it takes the hole that does the
-  most work: an H100 counts as 2.3 V100s (`GPU_SPEED` in keeper.py, measured on run1), so
+V100). When every chain holds its target, the keeper puts the free job slots (Rosie allows 4
+running jobs per user; the default single chain uses 1, leaving 3) to work as **extra** jobs
+that only run players:
+* each takes all free GPUs (up to 8) on one node of an extra partition, but not on a
+  partition where a waiting job of another user could use the free GPUs;
+* with more holes than slots it takes the holes that do the most work first: an H100 counts as 2.3 V100s (`GPU_SPEED` in keeper.py, measured on run1), so
   3 free H100s beat 5 free V100s and 8 free V100s beat 2 free H100s. A running extra job is
   not swapped for a better hole (that would restart its players);
-* every minute, the extra job asks `keeper yield-check` whether another user's waiting job
+* every 30 s, the extra job asks `keeper yield-check` whether another user's waiting job
   (one waiting for resources, not one held back by its own limits or dependencies) would
   fit once these GPUs are free and doesn't fit now. If so, it sends a `gpu` alert ("gave
   back ...") and cancels itself and its queued follow-up, so the GPUs are free at once. The
@@ -234,7 +241,7 @@ running jobs per user; the 3 chains use 3) to work as an **extra** job:
 * a job that can't start even with our extras released (such as freunds's 2-node job
   above) is no reason to give them back.
 
-The chains' own GPUs (4 H100 + 12 V100 by default) are never given back.
+The chains' own GPUs (2 H100 by default) are never given back.
 
 **What can still take a handover.** At each handover Slurm gives the freed
 GPUs to the oldest *eligible* waiting job that fits. Our follow-up is two weeks
@@ -399,7 +406,7 @@ printf 'home = %s\ninclude-system-site-packages = false\nversion = 3.12.11\n' $D
 | `train/` | Live coordination: `leader.json` lease, `steps/<S>/` tasks and results, `epoch_weights/`. |
 | `heartbeats/` | One file per live trainer and player. |
 | `timing/*.jsonl` | Durations of every game, prep/gradient task, step and save. |
-| `chain/<role>.json`, `chain/*_jobs.log` | Crash counter (and holding / stopped flag) and job history of each chain (`h100`, `v100`, `v100b`, `gap1`). |
+| `chain/<role>.json`, `chain/*_jobs.log` | Crash counter (and holding / stopped flag) and job history of each chain (`h100`, `gap1`..`gap3`, and any other chains in `CHAINS`). |
 | `chain/holding/` | One file per GPU (or whole job) a running chain job keeps idle, with the reason (2.3, "Holding"). |
 | `chain/retry` | Touched by `start.sh`; idle GPUs restart when it is newer than their hold. |
 | `extras/` | Last role of each borrowed GPU (old extras, off by default). |
@@ -420,7 +427,7 @@ choice, chain guard and follow-up lines, crashes).
 | `stop.sh [RUN] [--pause \| --now]` | `--pause`: `PAUSE` only (GPUs and queue kept, start.sh resumes). Default: `STOP`, cancel queued jobs, remove the cron line; `--now` cancels running jobs too. Sends a `status` alert. |
 | `status.sh [RUN] [--jobs\|--report\|--send]` | The status page (section 6): GPUs held per chain, what every GPU is doing, training, games, keeper, alerts. `--jobs` adds every queued job; `--report` prints the hourly phone report, `--send` sends it now. Built by `training/werewolf_rl/report.py`. |
 | `main.sbatch` | One chain job; calls `chain_start` from `chain.sh` (Slurm freezes this file at submit time, `chain.sh` is read at start). If `chain.sh` can't be read, it keeps the GPUs and retries every minute. |
-| `chain.sh` | `chain_start` (the whole job, never returns): `launch.env`, python choice (2.8), guard, queue top-up, start alert, then `chain_run_node`: `TRAIN_GPUS` (default half) trainers and the rest players, each with up to 3 restarts; then holding (`_chain_wait_retry`) instead of exiting. Also turns off NCCL P2P on `teaching`. |
+| `chain.sh` | `chain_start` (the whole job, never returns): `launch.env`, python choice (2.8), guard, queue top-up, start alert, then `chain_run_node`: `chain_train_gpus` trainers (chains: `TRAIN_GPUS`, default all; gap jobs: `JOB_TRAIN_GPUS` from the keeper, default 0) and the rest players, each with up to 3 restarts; then holding (`_chain_wait_retry`) instead of exiting. Also turns off NCCL P2P on `teaching`. |
 | `notify.env.example` | Template for the private text-alert settings (section 8). |
 | `extra.sbatch` | One borrowed GPU (old extras, off by default): `continuous extra-role` picks train or play, then runs `trainer.py` or `player.py` with `--role extra`. |
 | `trainer.py` | Loads the SFT model, builds a `TrainerWorker` and runs it until STOP, yield or the time limit. Leaves immediately on SIGTERM. |
@@ -501,13 +508,14 @@ choice, chain guard and follow-up lines, crashes).
 | `CHECKPOINT_DIR` | `checkpoints/checkpoint` | SFT checkpoint the policy starts from and the KL reference. |
 | `HYPERPARAMETERS` | `hyperparameters/adaptcleanv3_cand_00003.json` | Matrix-config overrides for loading that checkpoint. |
 | `MODEL_PATH` | `models/Qwen3-4B-Instruct-2507` | Base model. |
-| `CHAINS` | `h100:dgxh100:4 v100:dgx:8 v100b:dgx:4` | The chains, `role:partition:GPUs` (one node each, so at most 8). Jobs already queued keep their size; `stop.sh --now` + `start.sh` resizes at once. |
+| `CHAINS` | `h100:dgxh100:2` | The chains, `role:partition:GPUs` (one node each, so at most 8): the GPUs the run never gives back. Jobs already queued keep their size; `stop.sh --now` + `start.sh` resizes at once. |
 | `CHAIN_DEPTH` | `14` | Follow-up jobs kept queued per chain (days ahead). |
 | `HOLD_ON_FAILURE` | `1` | `1` = a main-chain job keeps its GPUs (idle) when something fails, until its time limit or a retry (2.3); `0` = it exits, and 3 crashed jobs stop the chain. |
 | `GAP_PARTITIONS` | `dgx,dgxh100` | Where gap jobs may go (`""` = none). |
 | `CPUS_PER_GPU`, `MEM_PER_GPU_GB` | `4`, `48` | Per-GPU CPUs and memory of every job. |
 | `EXTRA_SBATCH` | empty | Extra `sbatch` options for every job (e.g. `--exclude=dh-dgx1-2`, `--time=00:45:00`). |
-| `TRAIN_GPUS` | half of each job's GPUs | How many of each job's GPUs train (the rest play). |
+| `TRAIN_GPUS` | all | How many of each chain job's GPUs train (the rest play). Gap jobs only play, unless standing in for a waiting chain's trainers. |
+| `TRAIN_GPUS_<role>` | unset | The same for one chain (or gap) role, e.g. `TRAIN_GPUS_v100=0`. |
 | `KEEPER` | `1` | `0` = don't install the keeper's cron line. |
 | `REPORT_MINUTES` | `60` | The keeper's ntfy report of every GPU, sent this often on the clock (`0` = off). |
 | `TIME_MIN` | `00:30:00` | `--time-min` of every chain and gap job: start at once with a shorter limit when Slurm holds a node free for an older job (2.3). `""` = off. |

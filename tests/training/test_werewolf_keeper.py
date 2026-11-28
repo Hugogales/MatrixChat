@@ -300,7 +300,7 @@ def _fake_cluster(tmp_path, sacct_line="", player=CRASH_3_THEN_STOP):
     env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", REPO=REPO, RUN_DIR=str(run), RUN_NAME="t",
                CHAIN_SCRIPT="/x/main.sbatch", CHAIN_DEPTH="1", SLURM_JOB_ID="500", SLURM_JOB_PARTITION="dgx",
                CUDA_VISIBLE_DEVICES="0", CHAIN_POLL="0.2", CHAIN_RESTART_DELAY="0",
-               CHECKPOINT_DIR="c", HYPERPARAMETERS="h", MODEL_PATH="m")
+               CHECKPOINT_DIR="c", HYPERPARAMETERS="h", MODEL_PATH="m", TRAIN_GPUS="0")
     return run, calls, env
 
 
@@ -597,3 +597,67 @@ def test_sbatch_opts_time_min(tmp_path):
     env = open(os.path.join(spec["run_dir"], "launch.env")).read()
     assert "export CHAIN_TIME_MIN=00:30:00" in env and "export EXTRA_GPU_PARTITIONS=dgxh100,dgx\n" in env
     assert "--time-min=00:30:00" in env.split("CHAIN_OPTS_h100=")[1].splitlines()[0]
+
+
+def test_chain_train_gpus_chains_train_and_gap_jobs_play():
+    """Chains train on all their GPUs by default; gap jobs only play unless the keeper says how many
+    stand in for a chain's trainers; TRAIN_GPUS_<role> overrides either."""
+    def k(role, n, **env):
+        exports = " ".join(f"{key}={val}" for key, val in env.items())
+        script = (f"export CHAIN_ROLE={role} {exports}\n"
+                  f"source {REPO}/scripts/training/werewolf_continuous/chain.sh\nchain_train_gpus {n}\n")
+        env0 = {key: val for key, val in os.environ.items() if not key.startswith(("TRAIN_GPUS", "JOB_TRAIN"))}
+        return subprocess.run(["bash", "-c", script], env=env0, capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    assert k("h100", 2) == "2"
+    assert k("h100", 4, TRAIN_GPUS=1) == "1" and k("h100", 2, TRAIN_GPUS=5) == "2"
+    assert k("v100", 8, TRAIN_GPUS_v100=0) == "0"
+    assert k("gap1", 8) == "0" and k("gap1", 8, TRAIN_GPUS=2) == "0"
+    assert k("gap1", 4, JOB_TRAIN_GPUS=2) == "2" and k("gap1", 1, JOB_TRAIN_GPUS=2) == "1"
+
+
+def two_h100_trainers(tmp_path):
+    return make_spec(tmp_path, chains=kp.parse_chains("h100:dgxh100:2"))
+
+
+def test_default_fleet_gap_jobs_play_on_every_free_gpu(tmp_path):
+    """2 H100 trainers held by the chain; the 3 gap slots take the other free GPUs as players."""
+    spec = two_h100_trainers(tmp_path)
+    assert kp.gap_roles(spec) == ["gap1", "gap2", "gap3"]
+    chain = [job(100, "h100", "RUNNING", "dgxh100", 2, node="h2", reason="None")] + [
+        job(100 + k, "h100", part="dgxh100", gpus=2, reason="Dependency", dep=f"afterany:{99 + k}")
+        for k in range(1, 4)]
+    nodes = {"dgxh100": {"h1": free(8, 200, 1900), "h2": free(2)}, "dgx": {"d3": free(8), "d4": free(4)}}
+    slurm = FakeSlurm(chain, nodes)
+    kp.tick(spec["run_dir"], slurm=slurm, now=0.0, log=lambda *_: None, wait=False)
+    gaps = [(a, e) for a, e in slurm.submitted if any(x.startswith("--job-name=wwc-run1-gap") for x in a)]
+    assert [next(x for x in a if x.startswith("--gres")) for a, _ in gaps] == [
+        "--gres=gpu:8", "--gres=gpu:8", "--gres=gpu:2"]       # 2 H100 do more work than 4 V100
+    assert "--partition=dgxh100" in gaps[0][0] and "--partition=dgx" in gaps[1][0]
+    assert all(e["JOB_TRAIN_GPUS"] == "0" for _, e in gaps)
+
+
+def test_stand_in_gap_job_trains_until_the_chain_starts(tmp_path):
+    """While the trainer chain waits, a gap job on its partition runs the missing trainers; once the
+    chain holds its GPUs that gap job is re-placed as players only."""
+    spec = two_h100_trainers(tmp_path)
+    run = spec["run_dir"]
+    chain = [job(100, "h100", "PENDING", "dgxh100", 2, reason="Resources")] + [
+        job(100 + k, "h100", part="dgxh100", gpus=2, reason="Dependency", dep=f"afterany:{99 + k}")
+        for k in range(1, 4)]
+    slurm = FakeSlurm(chain, {"dgxh100": {"h1": free(4)}, "dgx": {}})
+    kp.tick(run, slurm=slurm, now=0.0, log=lambda *_: None, wait=False)
+    (argv, env), = [(a, e) for a, e in slurm.submitted if "--job-name=wwc-run1-gap1" in a]
+    assert "--gres=gpu:2" in argv and env["JOB_TRAIN_GPUS"] == "2"
+    assert json.load(open(os.path.join(run, "keeper", "state.json")))["gap_train"] == {"gap1": 2}
+
+    chain[0].update(state="RUNNING", node="h2", reason="None")
+    gap = job(1001, "gap1", "RUNNING", "dgxh100", 2, node="h1", reason="None")
+    state = {"gap_train": {"gap1": 2}}
+    _, cancel, fill = kp.plan(spec, kp.by_role(spec, chain + [gap]), {"dgxh100": {"h1": free(2)}}, state, 0.0)
+    assert any(r == "gap1" and "stand-in trainers are not needed" in why for r, why in cancel)
+    assert "gap1" in fill and state["gap_train"] == {}
+    state = {"gap_train": {"gap1": 0}}
+    _, cancel, _ = kp.plan(spec, kp.by_role(spec, chain + [gap]), {"dgxh100": {"h1": free(2)}}, state, 0.0)
+    assert cancel == []                        # a players-only gap job is kept as extra GPUs

@@ -70,8 +70,8 @@ DEFAULTS = {
     "mem_per_gpu_gb": 48,
 }
 WAITING = ("Resources", "Priority", "None")
-# Work per GPU, relative to a V100: picks between extra holes on different partitions (the
-# gap slot can hold only one). Measured on run1 (2026-11-20): games 21.3 vs 9.2 columns/s per
+# Work per GPU, relative to a V100: orders extra holes on different partitions (each gap
+# slot holds one node, and the job cap leaves only a few slots). Measured on run1 (2026-11-20): games 21.3 vs 9.2 columns/s per
 # GPU on H100 vs V100, trainer tasks ~4.5x faster; so 3 free H100 beat 5 free V100, 8 V100 beat 2 H100.
 GPU_SPEED = {"dgxh100": 2.3, "dgx": 1.0}
 CRON_TAG = "# werewolf_rl keeper"
@@ -306,6 +306,28 @@ def shortfall(spec, roles):
     return short
 
 
+def chain_trainers(spec, chain):
+    """How many of ``chain``'s GPUs train (chain.sh chain_train_gpus): TRAIN_GPUS_<role>, else
+    TRAIN_GPUS, else all."""
+    env = spec.get("env", {})
+    k = str(env.get(f"TRAIN_GPUS_{chain['role']}", env.get("TRAIN_GPUS", "all")))
+    if k == "all":
+        return chain["gpus"]
+    return min(int(k), chain["gpus"]) if k.isdigit() else 0
+
+
+def gap_trainers(spec, roles, partition, gpus):
+    """Trainers for a ``gpus``-GPU gap job on ``partition`` standing in for the chains there: the
+    trainers those chains lack (their missing GPUs train first), at most ``gpus``. Extra GPUs: 0."""
+    missing = 0
+    for c in spec["chains"]:
+        if c["partition"] != partition:
+            continue
+        held = sum(j["gpus"] for j in roles.get(c["role"], []) if j["state"] == "RUNNING")
+        missing += max(chain_trainers(spec, c) - held, 0)
+    return min(missing, gpus)
+
+
 # ----------------------------------------------------------------------------
 # Extra GPUs: beyond the chains' targets, held by the gap slot and given back
 # ----------------------------------------------------------------------------
@@ -483,6 +505,8 @@ def plan(spec, roles, nodes, state, now, stopped=(), requests=None):
             end(g, f"giving back extra GPUs: {why}")
         elif capped:
             end(g, f"chain job {capped[0]['id']} is blocked by the per-user job limit")
+        elif extra and state.get("gap_train", {}).get(g, 0) > 0 and total_short <= 0:
+            end(g, "the chains hold their target: its stand-in trainers are not needed (re-placed as players)")
         elif extra:
             continue  # extra GPUs beyond the targets: kept until someone else needs them
         elif total_short <= 0:
@@ -526,6 +550,9 @@ def plan(spec, roles, nodes, state, now, stopped=(), requests=None):
             del pending_since[jid]
     for key in [k for k, until in backoff.items() if until <= now]:
         del backoff[key]
+    gap_train = state.setdefault("gap_train", {})
+    for g in [g for g in gap_train if g not in live_gaps or g in {r for r, _ in cancel}]:
+        del gap_train[g]
 
     cancelled = {r for r, _ in cancel}
     extras_ok = total_short <= 0 and spec.get("extra_partitions") and not any(
@@ -551,6 +578,7 @@ def job_env(spec, role, prev_job=None):
         env["PATH"] = f"{bindir}:{env.get('PATH', '/usr/bin:/bin')}"
     env.pop("PREV_JOB", None)
     env.pop("TRAIN_GPUS", None)
+    env.pop("JOB_TRAIN_GPUS", None)
     if prev_job:
         env["PREV_JOB"] = str(prev_job)
     return env
@@ -674,15 +702,20 @@ def tick(run_dir, slurm=None, now=None, dry_run=False, log=print, wait=True):
                     act(f"{g}: {n} GPU(s) on {part} ({node}) would not start now"
                         f"{'' if start is None else ' (predicted ' + time.strftime('%F %T', time.localtime(start)) + ')'}")
                     continue
-                act(f"{g}: start a {n}-GPU job on {part} (hole on {node}); "
+                ntrain = 0 if mode == "extra" else gap_trainers(spec, roles, part, n)
+                act(f"{g}: start a {n}-GPU job on {part} (hole on {node}, {ntrain} train, {n - ntrain} play); "
                     + (f"chains lack {limit} GPUs" if mode != "extra" else
                        "extra GPUs, given back when another user needs them"))
                 if not dry_run:
+                    env = job_env(spec, g)
+                    env["JOB_TRAIN_GPUS"] = str(ntrain)
                     jid = slurm.submit([*sbatch_opts(spec, part, n), f"--job-name={job_name(spec, g)}",
-                                        "--export=ALL", spec["sbatch"]], job_env(spec, g))
+                                        "--export=ALL", spec["sbatch"]], env)
+                    state.setdefault("gap_train", {})[g] = ntrain
                     act(f"{g}: submitted job {jid}")
-                    nodes.get(part, {}).get(node, {}).update(gpus=0)
-                limit -= n
+                nodes.get(part, {}).get(node, {}).update(gpus=0)
+                if mode != "extra":  # extra GPUs: every gap slot may take up to gap_max_gpus
+                    limit -= n
                 running += 1
                 break
     summary["state"] = state

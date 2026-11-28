@@ -32,12 +32,16 @@
 #   RUN_DIR=checkpoints/werewolf_rl/continuous/<RUN_NAME>
 #   CHECKPOINT_DIR=checkpoints/checkpoint  HYPERPARAMETERS=hyperparameters/adaptcleanv3_cand_00003.json
 #   MODEL_PATH=models/Qwen3-4B-Instruct-2507
-#   CHAINS="h100:dgxh100:4 v100:dgx:8 v100b:dgx:4"   role:partition:GPUs (one node each, <= 8 GPUs)
+#   CHAINS="h100:dgxh100:2"  role:partition:GPUs (one node each, <= 8 GPUs): the GPUs the run always
+#                            keeps (default: 2 H100 trainers). Every other free GPU is taken by
+#                            gap jobs as players and given back when another user needs it.
 #   CHAIN_DEPTH=14           follow-up jobs kept queued per chain (days ahead)
 #   HOLD_ON_FAILURE=1        0 = a failing chain job exits (3 crashed jobs in a row stop the chain)
 #   GAP_PARTITIONS=dgx,dgxh100   where gap jobs may go ("" = no gap jobs)
 #   CPUS_PER_GPU=4  MEM_PER_GPU_GB=48   EXTRA_SBATCH=""   (e.g. "--exclude=dh-dgx1-2")
-#   TRAIN_GPUS=<half of each job's GPUs>
+#   TRAIN_GPUS=all           how many of each chain job's GPUs train (the rest play); gap jobs only
+#                            play (unless standing in for a chain's missing trainers).
+#   TRAIN_GPUS_<role>=N      the same for one chain or gap role (e.g. TRAIN_GPUS_v100=0)
 #   TRAINER_ARGS="--games_per_step 16 --save_every 1 --keep_last 3"   (trainer.py flags)
 #   PLAYER_ARGS=""                                                     (player.py flags)
 #   GAME_ARGS=""   game rules/sampling flags (game.add_game_args); written to the run's
@@ -60,7 +64,7 @@ case "$RUN_DIR" in /*) ;; *) RUN_DIR="$REPO/$RUN_DIR" ;; esac
 CHECKPOINT_DIR="${CHECKPOINT_DIR:-checkpoints/checkpoint}"
 HYPERPARAMETERS="${HYPERPARAMETERS:-hyperparameters/adaptcleanv3_cand_00003.json}"
 MODEL_PATH="${MODEL_PATH:-models/Qwen3-4B-Instruct-2507}"
-CHAINS="${CHAINS:-h100:dgxh100:4 v100:dgx:8 v100b:dgx:4}"
+CHAINS="${CHAINS:-h100:dgxh100:2}"
 CHAIN_DEPTH="${CHAIN_DEPTH:-14}"
 HOLD_ON_FAILURE="${HOLD_ON_FAILURE:-1}"
 GAP_PARTITIONS="${GAP_PARTITIONS-dgx,dgxh100}"
@@ -108,6 +112,7 @@ env_opts=(--env "CHECKPOINT_DIR=$CHECKPOINT_DIR" --env "HYPERPARAMETERS=$HYPERPA
           --env "EXTRA_PARTITIONS=" --env "MAX_EXTRA=0" --env "EXTRA_NAME=wwc-$RUN_NAME-extra"
           --env "HOLD_ON_FAILURE=$HOLD_ON_FAILURE")
 [ -n "${TRAIN_GPUS:-}" ] && env_opts+=(--env "TRAIN_GPUS=$TRAIN_GPUS")
+while IFS='=' read -r k v; do env_opts+=(--env "$k=$v"); done < <(env | grep -E '^TRAIN_GPUS_[A-Za-z0-9]+=' || true)
 python -m training.werewolf_rl.keeper write-launch --run_dir "$RUN_DIR" --run_name "$RUN_NAME" --repo "$REPO" \
   --chains "$CHAINS" --depth "$CHAIN_DEPTH" --gap_partitions "${GAP_PARTITIONS:-dgx}" "${gap_opt[@]}" \
   --cpus_per_gpu "$CPUS_PER_GPU" --mem_per_gpu_gb "$MEM_PER_GPU_GB" --extra_sbatch "$EXTRA_SBATCH" \

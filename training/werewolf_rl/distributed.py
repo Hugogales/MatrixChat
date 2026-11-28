@@ -47,8 +47,9 @@ import torch.nn.functional as F
 
 from . import continuous as cont
 from .core import (
-    SwapParams, disable_dropout, epoch_summary, in_critic_warmup, load_rl_state, mix_advantages, needs_reference,
-    optimizer_groups, reference_state, save_checkpoint, set_trainable, turn_advantages,
+    SwapParams, batch_language_summary, batch_role_summary, disable_dropout, epoch_summary, in_critic_warmup,
+    load_rl_state, mix_advantages, needs_reference, optimizer_groups, reference_state, save_checkpoint,
+    set_trainable, turn_advantages,
 )
 from .critic import MultiLayerResidualCritic, RoleConditionedEMA, default_tap_layers, explained_variance
 from .game import ROLES
@@ -743,7 +744,8 @@ class Leader:
         norm = {"actions": float(sum(g.tok_id.numel() + g.spk_act.numel() + g.ch_row.numel() for g in games)),
                 "speaks": float(sum(g.spk_act.numel() for g in games)),
                 "tokens": float(sum(g.tok_id.numel() for g in games)),
-                "turns": float(sum(g.turn_agent.numel() for g in games))}
+                "turns": float(sum(g.turn_agent.numel() for g in games)),
+                "games": float(len(games))}
 
         phases["advantages"], mark = time.time() - mark, time.time()
         # 3. PPO epochs: workers send gradients, the leader sums and steps.
@@ -778,7 +780,7 @@ class Leader:
             torch.nn.utils.clip_grad_norm_(list(self.critic.parameters()), args.max_grad_norm)
             self.optimizer.step()
             epoch_stats.append({"epoch": epoch, "grad_norm": grad_norm,
-                                **epoch_summary(totals, norm, w.loss_cfg.kl_on_speak),
+                                **epoch_summary(totals, norm, w.loss_cfg.kl_on_speak, w.reward_cfg.conv_loss_mode),
                                 "critic_loss": float(critic_loss.detach())})
             if epoch + 1 < args.ppo_epochs:
                 path = os.path.join(w.paths["epoch_weights"], f"{step:06d}_e{epoch + 1}.pt")
@@ -812,9 +814,21 @@ class Leader:
         phases["publish_save"] = time.time() - mark
         cont.record_time(self.run_dir, "learner_step", time.time() - t0, step=step)
         mism = [p["mismatch"] for p in preps]
+        language = batch_language_summary(results, w.tokenizer)
+        by_role = batch_role_summary(results, w.reward_cfg, critic_fit)
+        # Keep one lightweight decoded sample every 5 steps (no raw tensors) for transcript inspection.
+        if step == 1 or step % 5 == 0:
+            sroot = os.path.join(self.run_dir, "samples")
+            os.makedirs(sroot, exist_ok=True)
+            sample = {k: v for k, v in results[0].items() if k != "rollout"}
+            sample["step"] = step
+            sample["policy_version"] = self.version - (0 if warmup else 1)
+            cont.atomic_write_json(os.path.join(sroot, f"step_{step:06d}.json"), sample)
         record = {
             "step": step, "policy_version": self.version - (0 if warmup else 1), "games": n,
             "critic_warmup": warmup,
+            "language": language,
+            "by_role": by_role,
             "critic": {"loss": epoch_stats[-1]["critic_loss"] if epoch_stats else None, **critic_fit},
             "game_versions": sorted({r.get("pool_meta", {}).get("version", -1) for r in results}),
             "game_players": sorted({r.get("pool_meta", {}).get("gpu", "?") for r in results}),

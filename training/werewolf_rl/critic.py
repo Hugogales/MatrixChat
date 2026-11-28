@@ -30,40 +30,64 @@ def explained_variance(pred, target):
     return 1.0 - float((target - pred).var(unbiased=False)) / var
 
 
-class MultiLayerResidualCritic(nn.Module):
-    """Lean residual critic with two value heads, ``V_round`` and ``V_game``.
+class _ResBlock(nn.Module):
+    """Pre-norm residual block (Medusa-style): ``x + Dropout(SiLU(Linear(RMSNorm(x))))``.
 
-    Takes detached Qwen hidden states from ``tap_layers`` at each turn's
-    pre-turn cell (already gathered, ``[U, L, H]``) plus public game-state
-    features ``[U, game_feature_dim]``; nothing flows back into the policy.
+    Zero-initialized linear layer starts each block as an identity mapping while
+    keeping nonzero first-step gradients (``SiLU'(0) = 0.5``).
     """
 
-    def __init__(self, hidden_size, num_taps, max_agents=8, residual_dim=224, game_feat_dim=32,
-                 trunk_dim=256, dropout=0.1):
+    def __init__(self, dim, dropout=0.1):
+        super().__init__()
+        self.norm = nn.RMSNorm(dim)
+        self.linear = nn.Linear(dim, dim)
+        nn.init.zeros_(self.linear.weight)
+        nn.init.zeros_(self.linear.bias)
+        self.act = nn.SiLU()
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x):
+        return x + self.drop(self.act(self.linear(self.norm(x))))
+
+
+class MultiLayerResidualCritic(nn.Module):
+    """Multi-layer residual critic with two value heads, ``V_round`` and ``V_game``.
+
+    Takes detached Qwen hidden states from ``tap_layers`` at each turn's
+    pre-turn cell (already gathered, ``[U, L, H]``) plus game-state features
+    ``[U, game_feature_dim]``; nothing flows back into the policy. Each tapped
+    layer is normalized and projected into its own subspace, then concatenated
+    (EAGLE-3 style) with the encoded game features into a pre-norm residual
+    trunk (Medusa-style skip blocks).
+    """
+
+    def __init__(self, hidden_size, num_taps, max_agents=8, per_tap_dim=192, game_feat_dim=64,
+                 trunk_dim=512, num_blocks=2, dropout=0.1):
         super().__init__()
         self.layer_norms = nn.ModuleList([nn.RMSNorm(hidden_size) for _ in range(num_taps)])
-        self.layer_projs = nn.ModuleList([nn.Linear(hidden_size, residual_dim, bias=False)
+        self.layer_projs = nn.ModuleList([nn.Linear(hidden_size, per_tap_dim, bias=False)
                                           for _ in range(num_taps)])
-        self.layer_gates = nn.Parameter(torch.zeros(num_taps))
         self.game_encoder = nn.Sequential(
             nn.Linear(game_feature_dim(max_agents), game_feat_dim), nn.SiLU(),
             nn.Linear(game_feat_dim, game_feat_dim), nn.SiLU(),
         )
-        self.trunk = nn.Sequential(
-            nn.Linear(residual_dim + game_feat_dim, trunk_dim), nn.SiLU(), nn.Dropout(dropout),
-            nn.Linear(trunk_dim, trunk_dim), nn.SiLU(),
+        self.fuse = nn.Sequential(
+            nn.Linear(num_taps * per_tap_dim + game_feat_dim, trunk_dim), nn.SiLU(),
         )
+        self.blocks = nn.ModuleList([_ResBlock(trunk_dim, dropout=dropout) for _ in range(num_blocks)])
+        self.final_norm = nn.RMSNorm(trunk_dim)
         self.v_round_head = nn.Linear(trunk_dim, 1)
         self.v_game_head = nn.Linear(trunk_dim, 1)
 
     def forward(self, hidden, game_features):
         """``hidden`` ``[U, L, H]``, ``game_features`` ``[U, G]`` -> ``(v_round, v_game)``, each ``[U]``."""
         dtype = self.layer_projs[0].weight.dtype
-        weights = torch.softmax(self.layer_gates, dim=0)
-        fused = 0.0
-        for i, (norm, proj) in enumerate(zip(self.layer_norms, self.layer_projs)):
-            fused = fused + weights[i] * proj(norm(hidden[:, i].detach().to(dtype)))
-        z = self.trunk(torch.cat([fused, self.game_encoder(game_features.to(dtype))], dim=-1))
+        taps = [proj(norm(hidden[:, i].detach().to(dtype)))
+                for i, (norm, proj) in enumerate(zip(self.layer_norms, self.layer_projs))]
+        z = self.fuse(torch.cat([*taps, self.game_encoder(game_features.to(dtype))], dim=-1))
+        for block in self.blocks:
+            z = block(z)
+        z = self.final_norm(z)
         return self.v_round_head(z).squeeze(-1), self.v_game_head(z).squeeze(-1)
 
 

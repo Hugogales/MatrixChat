@@ -15,7 +15,9 @@ from types import SimpleNamespace
 import torch
 import torch.nn as nn
 
-from .rewards import RewardConfig, discounted_gae
+from . import conv_metrics as cm
+from .game import ROLES
+from .rewards import RewardConfig, discounted_gae, game_rewards, round_rewards
 
 INTERFACE_MODULES = ("agent_embeddings", "agent_attention", "agent_same_attention_bias", "agent_relation_bias",
                      "agent_dynamic_state", "channel_embeddings", "inactive_embedding", "activity_head")
@@ -234,14 +236,109 @@ def mix_advantages(normed, args):
     return args.w_round_adv * normed[:, 0] + args.w_game_adv * normed[:, 1]
 
 
-def epoch_summary(totals, norm, kl_on_speak):
-    """Per-action means from summed ``game_losses`` stats."""
+def epoch_summary(totals, norm, kl_on_speak, conv_loss_mode="bands"):
+    """Per-action / per-game means from summed ``game_losses`` stats."""
     kl_count = max(norm["actions"] - (0 if kl_on_speak else norm["speaks"]), 1)
-    return {
+    n_games = max(float(norm.get("games", 1.0)), 1.0)
+    floor_denom = n_games if conv_loss_mode == "bands" else max(norm["speaks"], 1)
+    out = {
+        "ppo_loss": totals.get("ppo_loss", 0.0),
+        "conv_loss": totals.get("conv_loss", 0.0),
         "ppo_clip_frac": totals.get("clip_frac", 0.0) / max(norm["actions"], 1),
         "approx_kl_old": totals.get("approx_kl_old", 0.0) / max(norm["actions"], 1),
         "kl_ref": totals["kl_ref"] / kl_count if "kl_ref" in totals else None,
-        "floor_penalty": totals.get("floor", 0.0) / max(norm["speaks"], 1),
+        "floor_penalty": totals.get("floor", 0.0) / floor_denom,
         "self_rep": totals.get("self_rep", 0.0) / max(norm["tokens"], 1),
         "echo": totals.get("echo", 0.0) / max(norm["tokens"], 1),
+        "filler": totals.get("filler", 0.0) / max(norm["tokens"], 1),
     }
+    bands = {k: totals[k] / n_games for k in totals if k.startswith("band_")}
+    if bands:
+        out["bands"] = bands
+    return out
+
+
+HUMAN_K2_BANDS = {
+    "overlap_rate": (None, 0.185),
+    "interruption_rate": (None, 0.068),
+    "silence_fraction": (None, 0.202),
+    "mean_utterance_words": (3.15, 11.27),
+    "short_utterance_share": (None, 0.448),
+    "filler_share": (None, 0.158),
+    "distinct_2": (0.767, None),
+    "self_repetition": (None, 0.076),
+    "speaking_gini": (None, 0.397),
+}
+
+
+def batch_language_summary(results, tokenizer=None):
+    """Concise language/turn-taking metrics averaged over a batch's discussion days, with
+    ``out_of_band`` flags against the human Werewolf k=2 bands."""
+    keys = ("overlap_rate", "interruption_rate", "silence_fraction", "mean_utterance_words",
+            "mean_utterance_tokens", "short_utterance_share", "filler_share", "distinct_2",
+            "self_repetition", "speaking_gini", "name_mention_rate")
+    vals = {k: [] for k in keys}
+    for r in results:
+        if "rollout" not in r:
+            continue
+        for day in cm.days_from_game_result(r):
+            if not day["columns"]:
+                continue
+            g = cm.day_metrics(day["columns"], decode=tokenizer, names=day["names"],
+                               players=day["players"])["game"]
+            for k in keys:
+                if g.get(k) is not None:
+                    vals[k].append(float(g[k]))
+    summary = {k: (round(sum(v) / len(v), 4) if v else None) for k, v in vals.items()}
+    oob = []
+    for k, (lo, hi) in HUMAN_K2_BANDS.items():
+        v = summary.get(k)
+        if v is None:
+            continue
+        if lo is not None and v < lo:
+            oob.append(f"{k}<{lo}")
+        if hi is not None and v > hi:
+            oob.append(f"{k}>{hi}")
+    summary["out_of_band"] = oob
+    return summary
+
+
+def batch_role_summary(results, reward_cfg: RewardConfig, critic_fit=None):
+    """Per-role table (Villager / Seer / Werewolf): win rate, mean S_vote, S_suspicion, S_win,
+    and critic explained variance."""
+    acc = {role: {"wins": [], "s_vote": [], "s_susp": [], "s_win": []} for role in ROLES}
+    for r in results:
+        ev = r["events"]
+        roles = ev["roles"]
+        winner = ev.get("winner")
+        wins = game_rewards(ev, reward_cfg)
+        rounds = round_rewards(ev, reward_cfg)
+        for seat, role in enumerate(roles):
+            if role not in acc:
+                continue
+            team = "Werewolves" if role == "Werewolf" else "Village"
+            if winner is not None:
+                acc[role]["wins"].append(1.0 if winner == team else 0.0)
+            acc[role]["s_win"].append(float(wins[seat]))
+        for (seat, _day), rv in rounds.items():
+            role = roles[seat]
+            if role in acc:
+                acc[role]["s_vote"].append(float(rv["s_vote"]))
+                acc[role]["s_susp"].append(float(rv["s_suspicion"]))
+    mean = lambda xs: round(sum(xs) / len(xs), 4) if xs else None  # noqa: E731
+    ev_r = (critic_fit or {}).get("ev_round_by_role", {})
+    ev_g = (critic_fit or {}).get("ev_game_by_role", {})
+    out = {}
+    for role in ROLES:
+        row = acc[role]
+        if not row["s_win"] and not row["s_vote"]:
+            continue
+        out[role] = {
+            "win_rate": mean(row["wins"]),
+            "s_vote": mean(row["s_vote"]),
+            "s_suspicion": mean(row["s_susp"]),
+            "s_win": mean(row["s_win"]),
+            "ev_round": round(ev_r[role], 4) if ev_r.get(role) is not None else None,
+            "ev_game": round(ev_g[role], 4) if ev_g.get(role) is not None else None,
+        }
+    return out

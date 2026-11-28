@@ -27,7 +27,30 @@ ROLE_WORDS = ("Werewolf", "Werewolves", "Seer", "Doctor", "Villager", "Villagers
 
 @dataclass
 class RewardConfig:
-    # Pillar 1: per-agent penalty-only floor thresholds (plan section 4.1).
+    # Pillar 1: human-band direct speaking loss ("bands", run2 default) vs legacy "floor" (run1).
+    conv_loss_mode: str = "bands"
+    band_weight: float = 0.05
+    band_overlap_hi: float = 0.185      # human overlap_rate k=2 upper (mean 0.048, sd 0.0685)
+    band_overlap_sd: float = 0.0685
+    band_interrupt_hi: float = 0.068    # human interruption_rate k=2 upper (mean 0.014, sd 0.027)
+    band_interrupt_sd: float = 0.027
+    band_utt_len_lo: float = 4.5        # human player_mean_utterance_words k=2 lower (~3.15w * 1.4)
+    band_utt_len_hi: float = 22.0       # SFT p90=20.3 tokens; prevents monologues without pushing SFT
+    band_utt_len_sd: float = 3.0
+    band_short_hi: float = 0.45         # human short_utterance_share k=2 upper (mean 0.204, sd 0.122)
+    band_short_sd: float = 0.122
+    band_short_tokens: int = 3          # <=3 tokens (~<=2 words)
+    band_rel_share_lo: float = 0.10     # human relative_share k=2 [0.10, 1.90] (mean 1.0, sd 0.45)
+    band_rel_share_hi: float = 1.90
+    band_rel_share_sd: float = 0.45
+    band_max_utt_tokens: float = 35.0   # human utterance_tokens k=2 upper (35.1)
+    band_max_utt_sd: float = 10.0
+    band_silence_hi: float = 0.202      # human silence_fraction k=2 upper (mean 0.147, sd 0.028)
+    band_silence_sd: float = 0.028
+    band_filler_hi: float = 0.18        # human filler_share k=2=0.158 + headroom; crushes token spam
+    band_filler_sd: float = 0.025
+    lambda_filler: float = 0.03
+    # Legacy Pillar 1 floor thresholds (plan section 4.1, used when conv_loss_mode="floor").
     overlap_grace: float = 5.0      # 1..5 tokens of overlap = 0 penalty
     overlap_tau: float = 4.0
     overlap_max_weight: float = 3.5
@@ -209,11 +232,15 @@ def floor_states(activity, spans, speaks, cfg: RewardConfig):
     wanted = {}
     for i, s in enumerate(speaks):
         wanted.setdefault(s["src"], []).append(i)
-    out = {k: [0.0] * len(speaks) for k in ("omega", "run", "share", "silence", "not_last")}
+    out = {k: [0.0] * len(speaks) for k in ("omega", "run", "share", "silence", "not_last", "other_mid")}
+    out["day"] = [-1.0] * len(speaks)
 
+    free_day = 0
     for span in spans:
         if not span.get("free", True):
             continue
+        day_id = float(free_day)
+        free_day += 1
         run = [0] * num_agents
         omega = [0] * num_agents
         tokens = [0] * num_agents
@@ -230,6 +257,8 @@ def floor_states(activity, spans, speaks, cfg: RewardConfig):
                 out["share"][i] = tokens[a] / total if total >= cfg.share_min_tokens else 0.0
                 out["silence"][i] = float(silence)
                 out["not_last"][i] = 0.0 if a in last else 1.0
+                out["other_mid"][i] = 1.0 if any(b != a and run[b] >= 3 for b in range(num_agents)) else 0.0
+                out["day"][i] = day_id
 
         emit(span["start"] - 1)
         for c in range(span["start"], span["end"]):
@@ -273,6 +302,145 @@ def floor_penalty(q, p_other, state, cfg: RewardConfig):
     silent = cfg.silence_max_weight * (1 - torch.exp(-relu(silence - cfg.silence_grace) / cfg.silence_tau))
     silent = silent * not_last * (1 - share) * (1 - q)
     return overlap + monopoly + silent
+
+
+def band_hinge(val, lo, hi, scale, linear_at=3.0):
+    """Differentiable hinge outside ``[lo, hi]`` in SD units: exact 0 inside, ``z^2`` up to
+    ``linear_at`` SD past the edge, linear beyond so gradients stay bounded and nonzero."""
+    below = torch.relu(lo - val) if lo is not None else torch.zeros_like(val)
+    above = torch.relu(val - hi) if hi is not None else torch.zeros_like(val)
+    z = (below + above) / max(scale, 1e-6)
+    return torch.where(z <= linear_at, z * z, (2.0 * linear_at) * z - linear_at * linear_at)
+
+
+def band_speaking_loss(q, p_other, spk_agent, spk_group, state, cfg: RewardConfig):
+    """Human-band direct speaking loss (differentiable in ``q = P(speak)``), zero inside bands.
+
+    Evaluates expected per-player-day speaking statistics from the current
+    policy's ``q`` over the game's free-discussion columns:
+      * overlap_rate (upper): allows human-level overlap and short backchannels
+      * interruption_rate (upper): starting while another speaker has run >= 3
+      * mean_utterance_tokens (both): catches 1-3-token burst gaming AND monologues
+      * short_utterance_share (upper): allows occasional "I agree", catches burst spam
+      * relative_share (both): prevents one player hogging or going silent
+      * max_utt_tokens (upper): caps individual runaway turns past 35 tokens
+      * silence_fraction (upper): prevents dead air without forcing artificial pauses
+
+    Returns ``(loss_scalar, components_dict)`` where ``components_dict`` holds
+    the unweighted mean hinge per band (for logging).
+    """
+    zero = q.new_zeros(())
+    names = ("band_overlap", "band_interrupt", "band_utt_len", "band_short_share",
+             "band_rel_share", "band_max_utt", "band_silence")
+    if not q.numel() or "day" not in state:
+        return zero, {k: 0.0 for k in names}
+    day = state["day"]
+    run = state["run"]
+    other_mid = state["other_mid"]
+    days = sorted(int(d) for d in day.unique().tolist() if d >= 0)
+    if not days:
+        return zero, {k: 0.0 for k in names}
+
+    buckets = {k: [] for k in names}
+    for d in days:
+        m_d = day == float(d)
+        agents = spk_agent[m_d].unique().tolist()
+        if not agents:
+            continue
+        day_tot = q[m_d].sum().detach()
+        n_alive = len(agents)
+        for a in agents:
+            m = m_d & (spk_agent == a)
+            qa, poa, runa, omid = q[m], p_other[m], run[m], other_mid[m]
+            exp_spk = qa.sum()
+            # Overlap rate (detached denominator so talking more cannot dilute overlap).
+            ov_rate = (qa * poa).sum() / exp_spk.detach().clamp(min=5.0)
+            buckets["band_overlap"].append(band_hinge(ov_rate, None, cfg.band_overlap_hi, cfg.band_overlap_sd))
+            # Mean utterance length & short-utterance share while speaking.
+            spk = runa >= 1
+            if int(spk.sum()) >= 3:
+                p_stop = (1.0 - qa[spk]).mean().clamp(min=0.01)
+                exp_len = 1.0 / p_stop
+                buckets["band_utt_len"].append(
+                    band_hinge(exp_len, cfg.band_utt_len_lo, cfg.band_utt_len_hi, cfg.band_utt_len_sd))
+                tot_stops = (1.0 - qa[spk]).sum().detach().clamp(min=2.0)
+                short_m = spk & (runa <= float(cfg.band_short_tokens))
+                if short_m.any():
+                    short_share = (1.0 - qa[short_m]).sum() / tot_stops
+                    buckets["band_short_share"].append(
+                        band_hinge(short_share, None, cfg.band_short_hi, cfg.band_short_sd))
+            # Relative speaking share (player-count normalized: 1.0 = equal).
+            if float(day_tot) >= 20.0:
+                rel_share = (n_alive * exp_spk) / day_tot
+                buckets["band_rel_share"].append(
+                    band_hinge(rel_share, cfg.band_rel_share_lo, cfg.band_rel_share_hi, cfg.band_rel_share_sd))
+            # Single-utterance tail guard past human utterance_tokens k=2 upper (35 tokens).
+            over = torch.relu(runa - cfg.band_max_utt_tokens) / max(cfg.band_max_utt_sd, 1e-6)
+            if bool((over > 0).any()):
+                buckets["band_max_utt"].append((over.clamp(max=3.0) * qa).mean())
+            else:
+                buckets["band_max_utt"].append(zero)
+
+        # Day-level interruption rate: starts while another speaker is mid-turn (run >= 3).
+        # Evaluated per day (~25-40 utterances, matching human_bands sample size) so one
+        # backchannel ("I agree") by a player with 4 turns/day is not penalized as 25%.
+        sil_d = m_d & (run == 0)
+        if sil_d.any():
+            exp_starts = q[sil_d].sum().detach().clamp(min=5.0)
+            int_rate = (q[sil_d] * other_mid[sil_d]).sum() / exp_starts
+            buckets["band_interrupt"].append(
+                band_hinge(int_rate, None, cfg.band_interrupt_hi, cfg.band_interrupt_sd))
+
+        # Day silence fraction: mean_c prod_{a in c} (1 - q_{a,c}).
+        grps = spk_group[m_d]
+        uniq_g, inv = torch.unique(grps, return_inverse=True)
+        log_q = torch.log1p(-q[m_d].clamp(0.0, 1.0 - 1e-6))
+        col_log_quiet = torch.zeros(uniq_g.numel(), device=q.device, dtype=q.dtype).index_add_(0, inv, log_q)
+        sil_frac = torch.exp(col_log_quiet).mean()
+        buckets["band_silence"].append(band_hinge(sil_frac, None, cfg.band_silence_hi, cfg.band_silence_sd))
+
+    total = zero
+    comp = {}
+    for k in names:
+        v = torch.stack(buckets[k]).mean() if buckets[k] else zero
+        total = total + v
+        comp[k] = float(v.detach())
+    return cfg.band_weight * total, comp
+
+
+def filler_penalty_targets(input_ids, activity, tokens, exempt, cfg: RewardConfig):
+    """Per token action, ``(targets, weights)`` for over-represented filler tokens.
+
+    If an agent speaks >= 20 tokens and its single most frequent non-exempt
+    token exceeds ``cfg.band_filler_hi`` (human k=2 + headroom), returns that
+    token as an unlikelihood target weighted by the human-band hinge. Zero
+    whenever ``top_share <= cfg.band_filler_hi``.
+    """
+    input_ids = input_ids.cpu()
+    activity = activity.bool().cpu()
+    num_agents = activity.shape[0]
+    overused = {}
+    for a in range(num_agents):
+        cols = activity[a].nonzero().flatten().tolist()
+        if len(cols) < 20:
+            continue
+        toks = input_ids[a, cols].tolist()
+        top_tok, count = Counter(toks).most_common(1)[0]
+        share = count / len(toks)
+        if share > cfg.band_filler_hi and top_tok not in exempt:
+            z = (share - cfg.band_filler_hi) / max(cfg.band_filler_sd, 1e-6)
+            w = z * z if z <= 3.0 else 6.0 * z - 9.0
+            overused[a] = (top_tok, float(w))
+    targets, weights = [], []
+    for action in tokens:
+        hit = overused.get(action["agent"])
+        if hit is not None:
+            targets.append([hit[0]])
+            weights.append(hit[1])
+        else:
+            targets.append([])
+            weights.append(0.0)
+    return targets, weights
 
 
 def exempt_token_ids(tokenizer, names):

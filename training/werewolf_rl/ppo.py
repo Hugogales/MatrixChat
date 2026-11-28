@@ -30,7 +30,15 @@ from .critic import NUM_ROLES, game_feature_dim
 from .game import PHASE_IDS, ROLE_IDS, ROLES, TURN_PHASE
 
 assert len(ROLES) == NUM_ROLES, "critic.NUM_ROLES must match game.ROLES"
-from .rewards import RewardConfig, floor_states, text_penalty_targets, turn_step_rewards, vote_score
+from .rewards import (
+    RewardConfig,
+    band_speaking_loss,
+    filler_penalty_targets,
+    floor_states,
+    text_penalty_targets,
+    turn_step_rewards,
+    vote_score,
+)
 
 
 @dataclass
@@ -51,6 +59,8 @@ class GameBatch:
     tok_ban: torch.Tensor            # [2, Q] (action, token id) banned pairs
     tok_rep: torch.Tensor            # [2, R] (action, token id) self-repetition targets
     tok_echo: torch.Tensor           # [2, E] (action, token id) echo targets
+    tok_filler: torch.Tensor         # [2, F] (action, token id) over-represented filler targets
+    tok_filler_w: torch.Tensor       # [N] per-action band-hinge weight for filler unlikelihood
     # Speak decisions.
     spk_agent: torch.Tensor          # [M]
     spk_src: torch.Tensor            # [M]
@@ -113,6 +123,7 @@ def prepare_game(result, tokenizer_exempt, reward_cfg: RewardConfig, max_agents,
     row_of = {p: i for i, p in enumerate(positions)}
 
     self_rep, echo = text_penalty_targets(input_ids[0], activity[0], tokens, tokenizer_exempt, reward_cfg)
+    filler, filler_w = filler_penalty_targets(input_ids[0], activity[0], tokens, tokenizer_exempt, reward_cfg)
     states = floor_states(activity[0], events["discussion_spans"], speaks, reward_cfg)
     groups = {}
     spk_group = [groups.setdefault(s["src"], len(groups)) for s in speaks]
@@ -156,6 +167,8 @@ def prepare_game(result, tokenizer_exempt, reward_cfg: RewardConfig, max_agents,
         tok_ban=_pairs([t["banned"] for t in tokens]),
         tok_rep=_pairs(self_rep),
         tok_echo=_pairs(echo),
+        tok_filler=_pairs(filler),
+        tok_filler_w=lt(filler_w, torch.float32),
         spk_agent=lt([s["agent"] for s in speaks]),
         spk_src=lt([s["src"] for s in speaks]),
         spk_act=lt([s["speak"] for s in speaks], torch.float32),
@@ -194,8 +207,8 @@ class SamplingConfig:
     vote_temperature: float
 
 
-def _token_chunk(rows, ids, pen_mask, ban_mask, rep_mask, echo_mask, scfg):
-    """Filtered log-prob of the sampled token, plus raw P(rep)/P(echo) maxima."""
+def _token_chunk(rows, ids, pen_mask, ban_mask, rep_mask, echo_mask, filler_mask, scfg):
+    """Filtered log-prob of the sampled token, plus raw P(rep)/P(echo)/P(filler) maxima."""
     z = rows.float()
     raw_logp = torch.log_softmax(z, dim=-1)
     rp = scfg.repetition_penalty
@@ -209,7 +222,8 @@ def _token_chunk(rows, ids, pen_mask, ban_mask, rep_mask, echo_mask, scfg):
     neg_inf = torch.finfo(raw_logp.dtype).min
     rep_max = raw_logp.masked_fill(~rep_mask, neg_inf).max(dim=-1).values
     echo_max = raw_logp.masked_fill(~echo_mask, neg_inf).max(dim=-1).values
-    return logp, rep_max, echo_max
+    filler_max = raw_logp.masked_fill(~filler_mask, neg_inf).max(dim=-1).values
+    return logp, rep_max, echo_max, filler_max
 
 
 def _pair_mask(pairs, lo, hi, vocab, device):
@@ -235,12 +249,13 @@ def evaluate_game(model, g: GameBatch, scfg: SamplingConfig, *, tap_layers=(), c
 
     # Word tokens, chunked (each chunk materializes [chunk, V] float tensors).
     n = g.tok_id.numel()
-    tok_logp, rep_max, echo_max = [], [], []
+    tok_logp, rep_max, echo_max, filler_max = [], [], [], []
     for lo in range(0, n, chunk):
         hi = min(n, lo + chunk)
         args = (logits[g.tok_row[lo:hi]], g.tok_id[lo:hi],
                 _pair_mask(g.tok_pen, lo, hi, vocab, device), _pair_mask(g.tok_ban, lo, hi, vocab, device),
-                _pair_mask(g.tok_rep, lo, hi, vocab, device), _pair_mask(g.tok_echo, lo, hi, vocab, device))
+                _pair_mask(g.tok_rep, lo, hi, vocab, device), _pair_mask(g.tok_echo, lo, hi, vocab, device),
+                _pair_mask(g.tok_filler, lo, hi, vocab, device))
         if use_checkpoint and torch.is_grad_enabled():
             res = checkpoint(_token_chunk, *args, scfg, use_reentrant=False)
         else:
@@ -248,10 +263,12 @@ def evaluate_game(model, g: GameBatch, scfg: SamplingConfig, *, tap_layers=(), c
         tok_logp.append(res[0])
         rep_max.append(res[1])
         echo_max.append(res[2])
+        filler_max.append(res[3])
     empty = logits.new_zeros(0, dtype=torch.float32)
     tok_logp = torch.cat(tok_logp) if tok_logp else empty
     rep_max = torch.cat(rep_max) if rep_max else empty
     echo_max = torch.cat(echo_max) if echo_max else empty
+    filler_max = torch.cat(filler_max) if filler_max else empty
 
     # Speak decisions.
     spk_logit = (act[g.spk_agent, g.spk_src] + g.spk_bias) / scfg.activity_temperature
@@ -267,7 +284,7 @@ def evaluate_game(model, g: GameBatch, scfg: SamplingConfig, *, tap_layers=(), c
         cand_logp = empty.view(0, 1)
         ch_logp = empty
     return {
-        "tok_logp": tok_logp, "rep_max": rep_max, "echo_max": echo_max,
+        "tok_logp": tok_logp, "rep_max": rep_max, "echo_max": echo_max, "filler_max": filler_max,
         "spk_logp": spk_logp, "q": q, "ch_logp": ch_logp, "cand_logp": cand_logp,
         "hidden": out.get("hidden"),
     }
@@ -319,38 +336,57 @@ def game_losses(g: GameBatch, cur, old, ref, adv, reward_cfg: RewardConfig, loss
     stats["clip_frac"] = float(((ratio - 1).abs() > loss_cfg.clip_eps).float().sum())
     stats["approx_kl_old"] = float((prev - new).detach().sum())
 
-    # KL to the reference (k3 estimator on the sampled actions). ``ref`` is None when the
+    # KL to the reference (k3 estimator in fp32 on the sampled actions). ``ref`` is None when the
     # reference pass was skipped (beta_kl = 0 and not a KL-logging step).
     kl = new.new_zeros(())
     if ref is not None:
         if loss_cfg.kl_on_speak:
-            ref_lp = torch.cat([ref["tok_logp"], ref["spk_logp"], ref["ch_logp"]]).detach()
-            cur_lp, kl_count = new, norm["actions"]
+            ref_lp = torch.cat([ref["tok_logp"], ref["spk_logp"], ref["ch_logp"]]).detach().float()
+            cur_lp, kl_count = new.float(), norm["actions"]
         else:
-            ref_lp = torch.cat([ref["tok_logp"], ref["ch_logp"]]).detach()
-            cur_lp, kl_count = torch.cat([cur["tok_logp"], cur["ch_logp"]]), norm["actions"] - norm["speaks"]
+            ref_lp = torch.cat([ref["tok_logp"], ref["ch_logp"]]).detach().float()
+            cur_lp = torch.cat([cur["tok_logp"], cur["ch_logp"]]).float()
+            kl_count = norm["actions"] - norm["speaks"]
         log_ratio = ref_lp - cur_lp
         kl = (torch.exp(log_ratio) - log_ratio - 1).sum() / max(kl_count, 1)
         stats["kl_ref"] = float(kl.detach() * max(kl_count, 1))
 
-    # Pillar 1: floor penalties on speak decisions + text unlikelihood on tokens.
+    # Pillar 1: speaking loss on speak decisions + text unlikelihood on tokens.
+    n_games = max(float(norm.get("games", 1.0)), 1.0)
+    band_comp = {}
     if g.spk_act.numel():
-        floor = floor_penalty_sum(cur["q"], g, reward_cfg) / max(norm["speaks"], 1)
+        if reward_cfg.conv_loss_mode == "bands":
+            speak_loss, band_comp = band_speaking_loss(
+                cur["q"], p_other(cur["q"], g.spk_group), g.spk_agent, g.spk_group, g.spk_state, reward_cfg
+            )
+            floor = speak_loss / n_games
+        else:
+            floor = floor_penalty_sum(cur["q"], g, reward_cfg) / max(norm["speaks"], 1)
     else:
         floor = new.new_zeros(())
     n_tok = g.tok_id.numel()
     has_rep = torch.zeros(n_tok, dtype=torch.bool, device=new.device)
     has_echo = torch.zeros(n_tok, dtype=torch.bool, device=new.device)
+    has_filler = torch.zeros(n_tok, dtype=torch.bool, device=new.device)
     if g.tok_rep.numel():
         has_rep[g.tok_rep[0]] = True
     if g.tok_echo.numel():
         has_echo[g.tok_echo[0]] = True
+    if g.tok_filler.numel():
+        has_filler[g.tok_filler[0]] = True
     rep = unlikelihood(cur["rep_max"], has_rep).sum() / max(norm["tokens"], 1)
     echo = unlikelihood(cur["echo_max"], has_echo).sum() / max(norm["tokens"], 1)
-    conv = floor + reward_cfg.lambda_rep * rep + reward_cfg.lambda_echo * echo
-    stats.update(floor=float(floor.detach()) * max(norm["speaks"], 1),
-                 self_rep=float(rep.detach()) * max(norm["tokens"], 1),
-                 echo=float(echo.detach()) * max(norm["tokens"], 1))
+    filler_unlik = (unlikelihood(cur["filler_max"], has_filler) * g.tok_filler_w).sum() / max(norm["tokens"], 1)
+    conv = floor + reward_cfg.lambda_rep * rep + reward_cfg.lambda_echo * echo + reward_cfg.lambda_filler * filler_unlik
+    stats.update(
+        ppo_loss=float(ppo.detach()),
+        conv_loss=float(conv.detach()),
+        floor=(float(floor.detach()) * (n_games if reward_cfg.conv_loss_mode == "bands" else max(norm["speaks"], 1))),
+        self_rep=float(rep.detach()) * max(norm["tokens"], 1),
+        echo=float(echo.detach()) * max(norm["tokens"], 1),
+        filler=float(filler_unlik.detach()) * max(norm["tokens"], 1),
+        **band_comp,
+    )
 
     loss = loss_cfg.lambda_conv * conv + loss_cfg.lambda_ppo * ppo + loss_cfg.beta_kl * kl
     return loss, stats

@@ -397,3 +397,131 @@ def test_silence_ramp_and_rescue_keep_logprobs_exact(tiny_policy):
             bias.copy_(saved)
     torch.testing.assert_close(out["tok_logp"], g.tok_logp_rollout, atol=1e-4, rtol=0)
     torch.testing.assert_close(out["spk_logp"], g.spk_logp_rollout, atol=1e-4, rtol=0)
+
+
+def _synth_speaking(activity, q_hi=0.999, q_lo=0.0001):
+    """Build speaks/groups/floor_states for one free-discussion day from an [A, T] bool matrix."""
+    from training.werewolf_rl.ppo import p_other
+    from training.werewolf_rl.rewards import band_speaking_loss
+
+    a, t = activity.shape
+    speaks = [{"agent": ag, "src": c - 1, "speak": int(activity[ag, c])}
+              for c in range(1, t) for ag in range(a)]
+    cfg = RewardConfig()
+    st = floor_states(activity, [{"start": 1, "end": t, "opener": 0, "free": True}], speaks, cfg)
+    state = {k: torch.tensor(v, dtype=torch.float32) for k, v in st.items()}
+    spk_agent = torch.tensor([s["agent"] for s in speaks], dtype=torch.long)
+    spk_group = torch.tensor([s["src"] for s in speaks], dtype=torch.long)
+    q_real = torch.tensor([q_hi if s["speak"] else q_lo for s in speaks], dtype=torch.float32, requires_grad=True)
+    loss, comp = band_speaking_loss(q_real, p_other(q_real, spk_group), spk_agent, spk_group, state, cfg)
+    return loss, comp, q_real, state, spk_agent
+
+
+def test_option_a_critic_concat_residual_and_detached():
+    """Option A critic uses per-layer RMSNorm + linear + concat + zero-init pre-norm residual blocks,
+    stays detached from policy hidden states, and trains all parameters."""
+    from training.werewolf_rl.critic import MultiLayerResidualCritic
+
+    c = MultiLayerResidualCritic(
+        hidden_size=64, num_taps=4, max_agents=8,
+        per_tap_dim=16, game_feat_dim=8, trunk_dim=32, num_blocks=2, dropout=0.0,
+    )
+    # Zero-initialized residual blocks start as exact identity.
+    for blk in c.blocks:
+        assert float(blk.linear.weight.abs().max()) == 0.0
+        assert float(blk.linear.bias.abs().max()) == 0.0
+    h = torch.randn(5, 4, 64, requires_grad=True)
+    feat = torch.randn(5, 17)
+    v_r, v_g = c(h, feat)
+    assert v_r.shape == (5,) and v_g.shape == (5,)
+    (v_r.sum() + v_g.sum()).backward()
+    assert h.grad is None, "critic must not push gradients into policy hidden states"
+    assert c.blocks[0].linear.weight.grad.abs().max() > 0.0
+    assert c.layer_projs[0].weight.grad.abs().max() > 0.0
+
+
+def test_band_speaking_loss_allows_human_speech_and_i_agree_but_penalizes_bursts():
+    """Human-like turns + an occasional 2-token 'I agree' backchannel cost 0; burst-talking is penalized."""
+    t = 160
+    act = torch.zeros(4, t, dtype=torch.bool)
+    c = 1
+    for turn in range(15):
+        ag = turn % 4
+        act[ag, c : c + 9] = True
+        if turn == 2:
+            act[(ag + 1) % 4, c + 4 : c + 6] = True  # occasional 2-token "I agree" overlap
+        c += 10
+    loss, comp, _, _, _ = _synth_speaking(act)
+    assert float(loss) == pytest.approx(0.0, abs=1e-6), f"human-like speech penalized: {comp}"
+
+    # Burst-talking: 1-2 token bursts every few columns (run1's failure mode).
+    burst = torch.zeros(4, 160, dtype=torch.bool)
+    for col in range(1, 155, 3):
+        ag = (col // 3) % 4
+        burst[ag, col : col + 2] = True
+    b_loss, b_comp, q_b, st_b, _ = _synth_speaking(burst)
+    assert float(b_loss) > 0.0
+    assert b_comp["band_utt_len"] > 0.0 and b_comp["band_short_share"] > 0.0
+    b_loss.backward()
+    # Gradient while speaking (run >= 1) should push q UP (negative dL/dq -> keep speaking past bursts).
+    assert float(q_b.grad[st_b["run"] >= 1].mean()) < 0.0
+
+
+def test_band_speaking_loss_penalizes_heavy_overlap_and_dead_air():
+    ov = torch.zeros(4, 80, dtype=torch.bool)
+    ov[0, 1:65] = True
+    ov[1, 5:65] = True
+    ov[2, 10:65] = True
+    ov[3, 15:65] = True
+    loss_ov, comp_ov, _, _, _ = _synth_speaking(ov)
+    assert float(loss_ov) > 0.0 and comp_ov["band_overlap"] > 0.0
+
+    quiet = torch.zeros(4, 80, dtype=torch.bool)
+    quiet[0, 1:10] = True
+    quiet[1, 40:49] = True
+    loss_q, comp_q, _, _, _ = _synth_speaking(quiet)
+    assert float(loss_q) > 0.0 and comp_q["band_silence"] > 0.0
+
+
+def test_filler_penalty_targets_zero_for_varied_speech_and_positive_for_spam():
+    from training.werewolf_rl.rewards import filler_penalty_targets
+
+    cfg = RewardConfig()
+    ids = torch.zeros(2, 40, dtype=torch.long)
+    act = torch.ones(2, 40, dtype=torch.bool)
+    ids[0] = torch.arange(100, 140)
+    ids[1] = torch.tensor([77 if i % 2 == 0 else 200 + i for i in range(40)])
+    tokens = [{"agent": 0, "src": 5}, {"agent": 1, "src": 5}]
+    targets, weights = filler_penalty_targets(ids, act, tokens, exempt=set(), cfg=cfg)
+    assert targets[0] == [] and weights[0] == 0.0
+    assert targets[1] == [77] and weights[1] > 0.0
+
+
+def test_two_werewolves_and_seer_end_to_end_and_logging(tiny_policy):
+    """7 players (2W + 1S + 4V, parity): wolves know each other, night choices recorded,
+    Seer gets its own role slot, and batch_language_summary / batch_role_summary work."""
+    from training.werewolf_rl.core import batch_language_summary, batch_role_summary
+
+    tok = WordTokenizer(512)
+    args = game_args(
+        num_players=7, num_werewolves=2, seer=True,
+        werewolves_win="parity", max_days=2, max_discussion_columns=24,
+    )
+    with torch.no_grad():
+        result = game_mod.play_game(
+            tiny_policy, tok, args, 3, record=True, log=lambda *a: None,
+            name_pool=["Alpha", "Bravo", "Carmen", "Delta", "Echo", "Faye", "Grace"],
+        )
+    roles = result["roles"]
+    assert roles.count("Werewolf") == 2 and roles.count("Seer") == 1 and roles.count("Villager") == 4
+    wolves = [i for i, r in enumerate(roles) if r == "Werewolf"]
+    assert result["names"][wolves[1]] in result["role_cards"][wolves[0]]
+    assert result["names"][wolves[0]] in result["role_cards"][wolves[1]]
+
+    g = prepare_game(result, set(), RewardConfig(win_split=1, win_lot_expected=1), max_agents=8, max_rounds=7)
+    seer_idx = roles.index("Seer")
+    assert int(g.turn_role[g.turn_agent == seer_idx][0]) == 1  # Seer's dedicated EMA slot
+    lang = batch_language_summary([result], tok)
+    assert "out_of_band" in lang and "overlap_rate" in lang
+    by_role = batch_role_summary([result], RewardConfig(win_split=1, win_lot_expected=1))
+    assert set(by_role) == {"Villager", "Seer", "Werewolf"}

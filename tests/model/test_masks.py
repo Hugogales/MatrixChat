@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from model.masks import build_matrix_causal_mask
@@ -160,3 +161,29 @@ def test_private_mask_end_to_end_zero_direct_influence(tiny_model):
         )
 
     assert torch.equal(out1.logits[:, 1], out2.logits[:, 1])
+
+
+@pytest.mark.parametrize("allow_same_column", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("seq_len", [1, 7])
+def test_new_column_queries_mask_matches_full_mask_exactly(allow_same_column, dtype, seq_len):
+    from model.masks import build_matrix_causal_mask, build_matrix_causal_mask_new_column_queries
+
+    torch.manual_seed(42)
+    b, a = 2, 7
+    s = a * seq_len
+    inactive = torch.rand(b, s) < 0.4
+    private = torch.rand(b, s) < 0.3
+    vis = torch.rand(b, a, a) < 0.3
+    vis[:, torch.arange(a), torch.arange(a)] = True
+
+    for inact, priv, v in [(None, None, None), (inactive, None, None), (inactive, private, vis)]:
+        full = build_matrix_causal_mask(
+            b, a, seq_len, device="cpu", dtype=dtype, allow_same_column=allow_same_column,
+            inactive_mask=inact, private_mask=priv, agent_visibility=v,
+        )
+        fast = build_matrix_causal_mask_new_column_queries(
+            b, a, seq_len, device="cpu", dtype=dtype, allow_same_column=allow_same_column,
+            inactive_mask=inact, private_mask=priv, agent_visibility=v,
+        )
+        assert torch.equal(fast, full[:, :, s - a : s, :])

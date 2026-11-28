@@ -265,8 +265,9 @@ def main(argv=None):
             sum(g.spk_act.numel() for g in games),
             sum(g.tok_id.numel() for g in games),
             sum(g.turn_agent.numel() for g in games),
+            len(games),
         ], device)
-        norm = {"actions": counts[0], "speaks": counts[1], "tokens": counts[2], "turns": counts[3]}
+        norm = {"actions": counts[0], "speaks": counts[1], "tokens": counts[2], "turns": counts[3], "games": counts[4]}
 
         # ---- 4. PPO epochs ----
         epoch_stats = []
@@ -305,7 +306,7 @@ def main(argv=None):
             keys = sorted(stats_sum)
             totals = dict(zip(keys, all_sum([stats_sum[k] for k in keys], device)))
             epoch_stats.append({"epoch": epoch, "grad_norm": grad_norm,
-                                **epoch_summary(totals, norm, loss_cfg.kl_on_speak),
+                                **epoch_summary(totals, norm, loss_cfg.kl_on_speak, reward_cfg.conv_loss_mode),
                                 "critic_loss": totals["critic_loss"] / norm["turns"]})
         del olds, refs
         torch.cuda.empty_cache() if device.type == "cuda" else None

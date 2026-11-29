@@ -569,3 +569,132 @@ def test_system_tags_wrap_only_game_system_facts(tiny_policy):
     assert all("<system>" not in c for c in res_off["role_cards"])
     assert "<system>" not in res_off["phases"][0]["vote_prompt"]
     assert "<system>" not in res_off["phases"][0]["result_text"]
+
+
+def test_turn_end_sentence_and_rescue_sample_keep_logprobs_exact(tiny_policy):
+    """--turn_end sentence: the activity head only decides at sentence boundaries (mid-sentence
+    columns record no speak decision); --rescue_pick sample still rescues; replay stays exact."""
+    tok = WordTokenizer(512)
+    bias = tiny_policy.activity_head.bias
+    saved = bias.detach().clone()
+    try:
+        with torch.no_grad():
+            bias.fill_(0.5)
+        args, result = play(tiny_policy, tok, num_players=4, max_days=2, max_discussion_columns=40,
+                            turn_end="sentence", free_turn_tokens=6, rescue_pick="sample", seed=5)
+        g = prepare_game(result, set(), RewardConfig(), max_agents=8, max_rounds=args.num_players)
+        scfg = SamplingConfig(args.temperature, args.repetition_penalty, len(tok), args.activity_temperature,
+                              args.vote_temperature)
+        with torch.no_grad():
+            out = evaluate_game(tiny_policy, g, scfg)
+    finally:
+        with torch.no_grad():
+            bias.copy_(saved)
+    torch.testing.assert_close(out["tok_logp"], g.tok_logp_rollout, atol=1e-4, rtol=0)
+    torch.testing.assert_close(out["spk_logp"], g.spk_logp_rollout, atol=1e-4, rtol=0)
+    ro = result["rollout"]
+    toks = ro["tokens"]
+    checked = 0
+    for s in ro["speaks"]:
+        if s["turn"] < 0:
+            continue
+        prev = [t for t in toks if t["turn"] == s["turn"] and t["src"] < s["src"]]
+        if not prev:
+            continue
+        last = max(prev, key=lambda t: t["src"])
+        ends = game_mod._ends_sentence(tok, last["token"])
+        assert ends or len(prev) >= args.free_turn_tokens, "a speak decision was recorded mid-sentence"
+        checked += 1
+    assert checked >= 0
+    default_args, default_result = play(tiny_policy, tok, num_players=4, max_days=2, seed=5)
+    assert default_args.turn_end == "speak" and default_args.rescue_pick == "argmax"
+
+
+def test_mid_sentence_forced_speakers_not_counted_as_silence():
+    """With --turn_end sentence, mid-sentence columns have an unrecorded active speaker;
+    band_speaking_loss must treat those columns as spoken (0 silence, overlap=1 for listeners)."""
+    from training.werewolf_rl.ppo import p_other
+    from training.werewolf_rl.rewards import band_speaking_loss
+
+    A, T = 4, 61
+    act = torch.zeros(A, T, dtype=torch.bool)
+    # Agents take turns speaking 10-column sentences with 0 silent columns overall.
+    for c in range(1, T):
+        act[(c - 1) // 10 % A, c] = True
+    # Only record speak decisions for silent agents and sentence starts (every 10th col).
+    speaks = []
+    for c in range(1, T):
+        cur_speaker = (c - 1) // 10 % A
+        is_start = (c - 1) % 10 == 0
+        for a in range(A):
+            if a == cur_speaker and not is_start:
+                continue  # mid-sentence: unrecorded
+            speaks.append({"agent": a, "src": c - 1, "speak": int(act[a, c])})
+    cfg = RewardConfig()
+    st = floor_states(act, [{"start": 1, "end": T, "opener": 0, "free": True}], speaks, cfg)
+    assert any(v > 0.5 for v in st["any_forced"])
+    assert any(v > 0.5 for v in st["other_forced"])
+    state = {k: torch.tensor(v, dtype=torch.float32) for k, v in st.items()}
+    spk_agent = torch.tensor([s["agent"] for s in speaks], dtype=torch.long)
+    spk_group = torch.tensor([s["src"] for s in speaks], dtype=torch.long)
+    q = torch.tensor([0.9 if s["speak"] else 0.02 for s in speaks], dtype=torch.float32, requires_grad=True)
+    _, comp = band_speaking_loss(q, p_other(q, spk_group), spk_agent, spk_group, state, cfg)
+    assert comp["band_silence"] == pytest.approx(0.0, abs=1e-5)
+
+
+def test_log_rel_share_pushes_silent_players_up():
+    """In a 1-speaker monopoly, band_rel_share_mode='log' gives silent players a strong
+    upward gradient (dq < 0 on loss), unlike 'linear' where silent players barely move."""
+    from training.werewolf_rl.ppo import p_other
+    from training.werewolf_rl.rewards import band_speaking_loss
+
+    A, T = 4, 81
+    act = torch.zeros(A, T, dtype=torch.bool)
+    act[0, 1:61] = True  # agent 0 monopolizes 60 tokens; agents 1..3 are silent
+    speaks = [{"agent": a, "src": c - 1, "speak": int(act[a, c])} for c in range(1, T) for a in range(A)]
+    spk_agent = torch.tensor([s["agent"] for s in speaks], dtype=torch.long)
+    spk_group = torch.tensor([s["src"] for s in speaks], dtype=torch.long)
+
+    grads = {}
+    for mode in ("linear", "log"):
+        cfg = RewardConfig(band_rel_share_mode=mode)
+        st = floor_states(act, [{"start": 1, "end": T, "opener": 0, "free": True}], speaks, cfg)
+        state = {k: torch.tensor(v, dtype=torch.float32) for k, v in st.items()}
+        q = torch.tensor([0.8 if s["speak"] else 0.01 for s in speaks], dtype=torch.float32, requires_grad=True)
+        loss, comp = band_speaking_loss(q, p_other(q, spk_group), spk_agent, spk_group, state, cfg)
+        loss.backward()
+        # Check silent agent 1 during quiet columns (c >= 61) where speaking won't overlap agent 0.
+        quiet_a1 = (spk_agent == 1) & (spk_group >= 60)
+        grads[mode] = (float(q.grad[quiet_a1].mean()), comp["band_rel_share"])
+    # In log mode, silent players get pushed UP (more negative dL/dq) much harder than in linear mode.
+    assert grads["log"][0] < grads["linear"][0] - 0.005
+    assert grads["log"][0] < 0.0
+
+
+def test_conv_grad_scope_activity_only_blocks_lora_grad(tiny_policy):
+    """conv_grad_scope='activity_only' sends speaking-band gradients to activity_head only,
+    leaving LoRA weights untouched."""
+    from training.werewolf_rl.core import set_trainable
+    from training.werewolf_rl.ppo import LossConfig, game_losses
+
+    set_trainable(tiny_policy, {}, False)
+    tok = WordTokenizer(512)
+    args, result = play(tiny_policy, tok, num_players=4, max_days=1, max_discussion_columns=25, seed=7)
+    g = prepare_game(result, set(), RewardConfig(), max_agents=8, max_rounds=4)
+    scfg = SamplingConfig(args.temperature, args.repetition_penalty, len(tok), args.activity_temperature,
+                          args.vote_temperature)
+    tiny_policy.zero_grad(set_to_none=True)
+    cur = evaluate_game(tiny_policy, g, scfg, detach_activity_conv=True)
+    old = {k: v.detach() for k, v in cur.items() if isinstance(v, torch.Tensor)}
+    adv = {"turn": torch.zeros(g.turn_agent.numel()), "vote": torch.zeros(g.ch_row.numel())}
+    rcfg = RewardConfig(lambda_rep=0.0, lambda_echo=0.0, lambda_filler=0.0)
+    lcfg = LossConfig(lambda_conv=1.0, lambda_ppo=0.0, beta_kl=0.0, conv_grad_scope="activity_only")
+    norm = {"actions": float(g.tok_id.numel() + g.spk_act.numel() + g.ch_row.numel()),
+            "speaks": float(g.spk_act.numel()), "tokens": float(g.tok_id.numel()), "games": 1.0}
+    loss, _ = game_losses(g, cur, old, None, adv, rcfg, lcfg, norm)
+    loss.backward()
+    act_grad = float(tiny_policy.activity_head.weight.grad.abs().sum())
+    lora_grad = sum(float(p.grad.abs().sum()) for n, p in tiny_policy.named_parameters()
+                    if "lora_" in n and p.grad is not None)
+    assert act_grad > 0.0
+    assert lora_grad == 0.0

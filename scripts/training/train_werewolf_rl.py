@@ -186,7 +186,8 @@ def main(argv=None):
 
     reward_cfg = RewardConfig(**{k: getattr(args, k) for k in vars(RewardConfig())})
     loss_cfg = LossConfig(args.lambda_conv, args.lambda_ppo, args.beta_kl, args.clip_eps,
-                          kl_on_speak=args.kl_reference == "sft")
+                          kl_on_speak=args.kl_reference == "sft" and bool(args.kl_speak),
+                          conv_grad_scope=args.conv_grad_scope)
     try:
         vocab_limit = len(tokenizer)
     except TypeError:
@@ -281,7 +282,8 @@ def main(argv=None):
                     if warmup:
                         cur, loss, stats = None, torch.zeros((), device=device), {}
                     else:
-                        cur = evaluate_game(model, g, scfg, chunk=args.token_chunk)
+                        cur = evaluate_game(model, g, scfg, chunk=args.token_chunk,
+                                        detach_activity_conv=loss_cfg.conv_grad_scope == "activity_only")
                         loss, stats = game_losses(g, cur, old, ref, pg, reward_cfg, loss_cfg, norm)
                     v_round, v_game = critic(old["hidden"][0].float(), g.turn_features)
                     critic_loss = (F.huber_loss(v_round, pg["targets"][:, 0], reduction="sum", delta=args.huber_delta)

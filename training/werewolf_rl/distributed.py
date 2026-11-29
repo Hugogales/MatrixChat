@@ -195,7 +195,8 @@ class TrainerWorker:
         self.max_agents = cfg.get("max_agents", 8)
         self.reward_cfg = RewardConfig(**{k: getattr(args, k) for k in vars(RewardConfig())})
         self.loss_cfg = LossConfig(args.lambda_conv, args.lambda_ppo, args.beta_kl, args.clip_eps,
-                                   kl_on_speak=args.kl_reference == "sft")
+                                   kl_on_speak=args.kl_reference == "sft" and bool(args.kl_speak),
+                                   conv_grad_scope=args.conv_grad_scope)
         try:
             vocab_limit = len(tokenizer)
         except TypeError:
@@ -427,7 +428,8 @@ class TrainerWorker:
                 self.timing["games"] += time.time() - tg
                 dev = lambda d: None if d is None else {k: v.to(self.device) for k, v in d.items()}  # noqa: E731
                 with self.autocast():
-                    cur = evaluate_game(self.model, g, self.scfg, chunk=self.args.token_chunk)
+                    cur = evaluate_game(self.model, g, self.scfg, chunk=self.args.token_chunk,
+                                        detach_activity_conv=self.loss_cfg.conv_grad_scope == "activity_only")
                     loss, stats = game_losses(g, cur, dev(prep["old"]), dev(prep["ref"]), dev(adv),
                                               self.reward_cfg, self.loss_cfg, task["norm"])
                 (loss * scale).backward()
@@ -684,11 +686,21 @@ class Leader:
     @staticmethod
     def _critic_fit(values, targets, roles):
         """Explained variance of the pre-update critic, per head, overall and per role."""
+        def calib(v, t):
+            """``(corr, std(V) / std(target))``: a well-shrunk critic has std ratio ~ corr (<= 1)."""
+            if v.numel() < 3 or float(t.std()) < 1e-6 or float(v.std()) < 1e-6:
+                return None
+            corr = float(((v - v.mean()) * (t - t.mean())).mean() / (v.std(unbiased=False) * t.std(unbiased=False)))
+            return {"corr": corr, "std_ratio": float(v.std(unbiased=False) / t.std(unbiased=False))}
+
         fit = {}
         for s, head in enumerate(("round", "game")):
             fit[f"ev_{head}"] = explained_variance(values[:, s], targets[:, s])
             fit[f"ev_{head}_by_role"] = {
                 role: explained_variance(values[roles == r, s], targets[roles == r, s])
+                for r, role in enumerate(ROLES) if bool((roles == r).any())}
+            fit[f"calib_{head}_by_role"] = {
+                role: calib(values[roles == r, s], targets[roles == r, s])
                 for r, role in enumerate(ROLES) if bool((roles == r).any())}
         return fit
 
@@ -776,12 +788,23 @@ class Leader:
                     owner[i] = task["worker"]
             critic_loss = self._critic_loss(hidden, feats, targets, norm)
             critic_loss.backward()
-            grad_norm = float(torch.nn.utils.clip_grad_norm_(list(w.params.values()), args.max_grad_norm))
+            if w.loss_cfg.conv_grad_scope == "activity_only":
+                act_ps = [p for n, p in w.params.items() if n.startswith("activity_head.")]
+                other_ps = [p for n, p in w.params.items() if not n.startswith("activity_head.")]
+                act_gn = float(torch.nn.utils.clip_grad_norm_(act_ps, args.max_grad_norm)) if act_ps else 0.0
+                other_gn = float(torch.nn.utils.clip_grad_norm_(other_ps, args.max_grad_norm)) if other_ps else 0.0
+                grad_norm = other_gn
+            else:
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(list(w.params.values()), args.max_grad_norm))
+                act_gn = None
             torch.nn.utils.clip_grad_norm_(list(self.critic.parameters()), args.max_grad_norm)
             self.optimizer.step()
-            epoch_stats.append({"epoch": epoch, "grad_norm": grad_norm,
-                                **epoch_summary(totals, norm, w.loss_cfg.kl_on_speak, w.reward_cfg.conv_loss_mode),
-                                "critic_loss": float(critic_loss.detach())})
+            ep_entry = {"epoch": epoch, "grad_norm": grad_norm,
+                        **epoch_summary(totals, norm, w.loss_cfg.kl_on_speak, w.reward_cfg.conv_loss_mode),
+                        "critic_loss": float(critic_loss.detach())}
+            if act_gn is not None:
+                ep_entry["activity_grad_norm"] = act_gn
+            epoch_stats.append(ep_entry)
             if epoch + 1 < args.ppo_epochs:
                 path = os.path.join(w.paths["epoch_weights"], f"{step:06d}_e{epoch + 1}.pt")
                 torch.save(w.trainable_state(), path + ".tmp")

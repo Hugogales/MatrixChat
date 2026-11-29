@@ -235,12 +235,13 @@ def _pair_mask(pairs, lo, hi, vocab, device):
 
 
 def evaluate_game(model, g: GameBatch, scfg: SamplingConfig, *, tap_layers=(), chunk=128,
-                  use_checkpoint=True):
+                  use_checkpoint=True, detach_activity_conv=False):
     """One teacher-forced pass: log-probs of every recorded action under the current weights."""
     out = model.forward_selected(
         g.input_ids, g.logit_positions,
         input_activity_mask=g.activity, input_private_mask=g.private, agent_visibility=g.visibility,
         hidden_layers=tuple(tap_layers), hidden_positions=g.turn_hidden_pos if tap_layers else None,
+        detach_activity_conv=detach_activity_conv,
     )
     logits = out["logits"][0]               # [K, V]
     act = out["activity_logits"][0].float()  # [A, T]
@@ -274,6 +275,11 @@ def evaluate_game(model, g: GameBatch, scfg: SamplingConfig, *, tap_layers=(), c
     spk_logit = (act[g.spk_agent, g.spk_src] + g.spk_bias) / scfg.activity_temperature
     spk_logp = torch.where(g.spk_act > 0, F.logsigmoid(spk_logit), F.logsigmoid(-spk_logit))
     q = torch.sigmoid(spk_logit)
+    if "activity_logits_detached" in out:
+        act_det = out["activity_logits_detached"][0].float()
+        q_conv = torch.sigmoid((act_det[g.spk_agent, g.spk_src] + g.spk_bias) / scfg.activity_temperature)
+    else:
+        q_conv = q
 
     # Name choices: softmax over each candidate's single name token.
     if g.ch_row.numel():
@@ -285,7 +291,7 @@ def evaluate_game(model, g: GameBatch, scfg: SamplingConfig, *, tap_layers=(), c
         ch_logp = empty
     return {
         "tok_logp": tok_logp, "rep_max": rep_max, "echo_max": echo_max, "filler_max": filler_max,
-        "spk_logp": spk_logp, "q": q, "ch_logp": ch_logp, "cand_logp": cand_logp,
+        "spk_logp": spk_logp, "q": q, "q_conv": q_conv, "ch_logp": ch_logp, "cand_logp": cand_logp,
         "hidden": out.get("hidden"),
     }
 
@@ -312,6 +318,7 @@ class LossConfig:
     beta_kl: float = 0.02
     clip_eps: float = 0.2
     kl_on_speak: bool = True  # False for a plain-Qwen reference (it has no activity head)
+    conv_grad_scope: str = "all"  # "all" or "activity_only" (detach L_conv speaking loss from backbone/LoRA)
 
 
 def game_losses(g: GameBatch, cur, old, ref, adv, reward_cfg: RewardConfig, loss_cfg: LossConfig,
@@ -350,18 +357,26 @@ def game_losses(g: GameBatch, cur, old, ref, adv, reward_cfg: RewardConfig, loss
         log_ratio = ref_lp - cur_lp
         kl = (torch.exp(log_ratio) - log_ratio - 1).sum() / max(kl_count, 1)
         stats["kl_ref"] = float(kl.detach() * max(kl_count, 1))
+        # Always log the text/vote and speak-decision parts of the drift separately (k3, fp32).
+        with torch.no_grad():
+            r_all = torch.cat([ref["tok_logp"], ref["spk_logp"], ref["ch_logp"]]).float() - new.detach().float()
+            k_all = torch.exp(r_all) - r_all - 1
+            n_tok_, n_spk_ = cur["tok_logp"].numel(), cur["spk_logp"].numel()
+            stats["kl_speak_sum"] = float(k_all[n_tok_:n_tok_ + n_spk_].sum())
+            stats["kl_text_sum"] = float(k_all[:n_tok_].sum() + k_all[n_tok_ + n_spk_:].sum())
 
     # Pillar 1: speaking loss on speak decisions + text unlikelihood on tokens.
     n_games = max(float(norm.get("games", 1.0)), 1.0)
     band_comp = {}
+    q_conv = cur.get("q_conv", cur["q"])
     if g.spk_act.numel():
         if reward_cfg.conv_loss_mode == "bands":
             speak_loss, band_comp = band_speaking_loss(
-                cur["q"], p_other(cur["q"], g.spk_group), g.spk_agent, g.spk_group, g.spk_state, reward_cfg
+                q_conv, p_other(q_conv, g.spk_group), g.spk_agent, g.spk_group, g.spk_state, reward_cfg
             )
             floor = speak_loss / n_games
         else:
-            floor = floor_penalty_sum(cur["q"], g, reward_cfg) / max(norm["speaks"], 1)
+            floor = floor_penalty_sum(q_conv, g, reward_cfg) / max(norm["speaks"], 1)
     else:
         floor = new.new_zeros(())
     n_tok = g.tok_id.numel()

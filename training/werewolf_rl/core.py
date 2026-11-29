@@ -28,6 +28,9 @@ def add_rl_args(p):
     p.add_argument("--ppo_epochs", type=int, default=2)
     p.add_argument("--lora_lr", type=float, default=1e-5)
     p.add_argument("--interface_lr", type=float, default=1e-5)
+    p.add_argument("--activity_lr", type=float, default=0.0,
+                   help="Optional separate LR for activity_head (0 = use --interface_lr). Useful with "
+                        "--conv_grad_scope activity_only so the 2.6k-param linear head moves at a normal pace.")
     p.add_argument("--base_lr", type=float, default=1e-6)
     p.add_argument("--critic_lr", type=float, default=1e-4)
     p.add_argument("--weight_decay", type=float, default=0.0)
@@ -38,6 +41,14 @@ def add_rl_args(p):
     p.add_argument("--lambda_ppo", type=float, default=0.25)
     p.add_argument("--beta_kl", type=float, default=0.02)
     p.add_argument("--kl_reference", choices=["sft", "qwen"], default="sft")
+    p.add_argument("--kl_speak", type=int, default=1,
+                   help="1 = the KL term also covers speak/stop decisions (run2 behaviour); 0 = KL only on "
+                        "text tokens and name choices, so it anchors the words without fighting the "
+                        "human-band speaking loss. kl_text / kl_speak are logged either way.")
+    p.add_argument("--conv_grad_scope", choices=["all", "activity_only"], default="all",
+                   help="all = speaking band gradients flow into LoRA + interface + activity_head; "
+                        "activity_only = detach the hidden state before activity_head for L_conv (and clip "
+                        "activity_head separately) so speaking penalties cannot distort LoRA or squash PPO.")
     p.add_argument("--kl_log_every", type=int, default=10,
                    help="With --beta_kl 0 the reference pass is skipped; still run it every this many steps "
                         "so KL to the reference is logged as a drift warning (0 = never).")
@@ -93,15 +104,25 @@ def set_trainable(model, saved, train_base_layers):
 
 
 def optimizer_groups(model, critic, args):
+    act_lr = getattr(args, "activity_lr", 0.0) or 0.0
+    act_ids = ({id(p) for p in model.activity_head.parameters()}
+               if act_lr > 0 and getattr(model, "activity_head", None) is not None else set())
     interface_ids = {id(p) for name in INTERFACE_MODULES for m in [getattr(model, name, None)]
-                     if m is not None for p in m.parameters()}
-    groups = {"interface": [], "lora": [], "base": []}
+                     if m is not None for p in m.parameters()} - act_ids
+    groups = {"activity": [], "interface": [], "lora": [], "base": []}
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        key = "interface" if id(p) in interface_ids else "lora" if "lora_" in name else "base"
+        if id(p) in act_ids:
+            key = "activity"
+        elif id(p) in interface_ids:
+            key = "interface"
+        elif "lora_" in name:
+            key = "lora"
+        else:
+            key = "base"
         groups[key].append(p)
-    lrs = {"interface": args.interface_lr, "lora": args.lora_lr, "base": args.base_lr}
+    lrs = {"activity": act_lr, "interface": args.interface_lr, "lora": args.lora_lr, "base": args.base_lr}
     out = [{"params": ps, "lr": lrs[k], "group_name": k} for k, ps in groups.items() if ps]
     out.append({"params": list(critic.parameters()), "lr": args.critic_lr, "group_name": "critic"})
     return out
@@ -247,6 +268,9 @@ def epoch_summary(totals, norm, kl_on_speak, conv_loss_mode="bands"):
         "ppo_clip_frac": totals.get("clip_frac", 0.0) / max(norm["actions"], 1),
         "approx_kl_old": totals.get("approx_kl_old", 0.0) / max(norm["actions"], 1),
         "kl_ref": totals["kl_ref"] / kl_count if "kl_ref" in totals else None,
+        "kl_text": (totals["kl_text_sum"] / max(norm["actions"] - norm["speaks"], 1)
+                    if "kl_text_sum" in totals else None),
+        "kl_speak": (totals["kl_speak_sum"] / max(norm["speaks"], 1) if "kl_speak_sum" in totals else None),
         "floor_penalty": totals.get("floor", 0.0) / floor_denom,
         "self_rep": totals.get("self_rep", 0.0) / max(norm["tokens"], 1),
         "echo": totals.get("echo", 0.0) / max(norm["tokens"], 1),

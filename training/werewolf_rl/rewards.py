@@ -16,6 +16,7 @@ config field that controls it.
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 from dataclasses import dataclass
 
@@ -43,6 +44,7 @@ class RewardConfig:
     band_rel_share_lo: float = 0.10     # human relative_share k=2 [0.10, 1.90] (mean 1.0, sd 0.45)
     band_rel_share_hi: float = 1.90
     band_rel_share_sd: float = 0.45
+    band_rel_share_mode: str = "linear"  # "linear" (default) or "log" (symmetric push for silent players)
     band_max_utt_tokens: float = 35.0   # human utterance_tokens k=2 upper (35.1)
     band_max_utt_sd: float = 10.0
     band_silence_hi: float = 0.202      # human silence_fraction k=2 upper (mean 0.147, sd 0.028)
@@ -232,7 +234,8 @@ def floor_states(activity, spans, speaks, cfg: RewardConfig):
     wanted = {}
     for i, s in enumerate(speaks):
         wanted.setdefault(s["src"], []).append(i)
-    out = {k: [0.0] * len(speaks) for k in ("omega", "run", "share", "silence", "not_last", "other_mid")}
+    out = {k: [0.0] * len(speaks) for k in ("omega", "run", "share", "silence", "not_last", "other_mid",
+                                             "other_forced", "any_forced", "forced_tok")}
     out["day"] = [-1.0] * len(speaks)
 
     free_day = 0
@@ -244,13 +247,26 @@ def floor_states(activity, spans, speaks, cfg: RewardConfig):
         run = [0] * num_agents
         omega = [0] * num_agents
         tokens = [0] * num_agents
+        forced_count = [0] * num_agents
+        day_decisions = [[] for _ in range(num_agents)]
         total = 0
         silence = 0
         owner = None
         last = {span.get("opener")}
 
         def emit(src):
-            for i in wanted.get(src, []):
+            nxt = src + 1
+            idxs = wanted.get(src, [])
+            if nxt < span["end"]:
+                speakers_next = [a for a in range(num_agents) if activity[a, nxt]]
+                recorded_next = {speaks[i]["agent"] for i in idxs}
+                forced_next = {a for a in speakers_next if a not in recorded_next}
+                for a in forced_next:
+                    forced_count[a] += 1
+            else:
+                forced_next = set()
+            any_f = 1.0 if forced_next else 0.0
+            for i in idxs:
                 a = speaks[i]["agent"]
                 out["omega"][i] = float(omega[a])
                 out["run"][i] = float(run[a])
@@ -258,7 +274,10 @@ def floor_states(activity, spans, speaks, cfg: RewardConfig):
                 out["silence"][i] = float(silence)
                 out["not_last"][i] = 0.0 if a in last else 1.0
                 out["other_mid"][i] = 1.0 if any(b != a and run[b] >= 3 for b in range(num_agents)) else 0.0
+                out["other_forced"][i] = 1.0 if any(b != a for b in forced_next) else 0.0
+                out["any_forced"][i] = any_f
                 out["day"][i] = day_id
+                day_decisions[a].append(i)
 
         emit(span["start"] - 1)
         for c in range(span["start"], span["end"]):
@@ -282,6 +301,11 @@ def floor_states(activity, spans, speaks, cfg: RewardConfig):
             if speakers:
                 last = set(speakers)
             emit(c)
+        for a in range(num_agents):
+            if day_decisions[a] and forced_count[a]:
+                per = float(forced_count[a]) / len(day_decisions[a])
+                for i in day_decisions[a]:
+                    out["forced_tok"][i] = per
     return out
 
 
@@ -337,6 +361,10 @@ def band_speaking_loss(q, p_other, spk_agent, spk_group, state, cfg: RewardConfi
     day = state["day"]
     run = state["run"]
     other_mid = state["other_mid"]
+    other_forced = state.get("other_forced")
+    any_forced = state.get("any_forced")
+    forced_tok = state.get("forced_tok")
+    po_eff = torch.where(other_forced > 0.5, torch.ones_like(p_other), p_other) if other_forced is not None else p_other
     days = sorted(int(d) for d in day.unique().tolist() if d >= 0)
     if not days:
         return zero, {k: 0.0 for k in names}
@@ -347,20 +375,29 @@ def band_speaking_loss(q, p_other, spk_agent, spk_group, state, cfg: RewardConfi
         agents = spk_agent[m_d].unique().tolist()
         if not agents:
             continue
-        day_tot = q[m_d].sum().detach()
+        day_forced = forced_tok[m_d].sum() if forced_tok is not None else zero
+        day_tot = (q[m_d].sum() + day_forced).detach()
         n_alive = len(agents)
         for a in agents:
             m = m_d & (spk_agent == a)
-            qa, poa, runa, omid = q[m], p_other[m], run[m], other_mid[m]
-            exp_spk = qa.sum()
+            qa, poa, runa = q[m], po_eff[m], run[m]
+            ft_a = forced_tok[m].sum() if forced_tok is not None else zero
+            exp_spk_rec = qa.sum()
+            exp_spk_tot = exp_spk_rec + ft_a
             # Overlap rate (detached denominator so talking more cannot dilute overlap).
-            ov_rate = (qa * poa).sum() / exp_spk.detach().clamp(min=5.0)
+            ov_rate = (qa * poa).sum() / exp_spk_rec.detach().clamp(min=5.0)
             buckets["band_overlap"].append(band_hinge(ov_rate, None, cfg.band_overlap_hi, cfg.band_overlap_sd))
             # Mean utterance length & short-utterance share while speaking.
             spk = runa >= 1
             if int(spk.sum()) >= 3:
                 p_stop = (1.0 - qa[spk]).mean().clamp(min=0.01)
-                exp_len = 1.0 / p_stop
+                if float(ft_a) > 0.0:
+                    # --turn_end sentence: stop decisions only happen at sentence boundaries, so
+                    # multiply by average tokens per sentence segment.
+                    seg_len = (int(spk.sum()) + float(ft_a)) / max(int(spk.sum()), 1)
+                    exp_len = seg_len / p_stop
+                else:
+                    exp_len = 1.0 / p_stop
                 buckets["band_utt_len"].append(
                     band_hinge(exp_len, cfg.band_utt_len_lo, cfg.band_utt_len_hi, cfg.band_utt_len_sd))
                 tot_stops = (1.0 - qa[spk]).sum().detach().clamp(min=2.0)
@@ -371,9 +408,16 @@ def band_speaking_loss(q, p_other, spk_agent, spk_group, state, cfg: RewardConfi
                         band_hinge(short_share, None, cfg.band_short_hi, cfg.band_short_sd))
             # Relative speaking share (player-count normalized: 1.0 = equal).
             if float(day_tot) >= 20.0:
-                rel_share = (n_alive * exp_spk) / day_tot
-                buckets["band_rel_share"].append(
-                    band_hinge(rel_share, cfg.band_rel_share_lo, cfg.band_rel_share_hi, cfg.band_rel_share_sd))
+                rel_share = (n_alive * exp_spk_tot) / day_tot
+                if cfg.band_rel_share_mode == "log":
+                    eps = 0.20
+                    val = torch.log(rel_share.clamp(min=0.0) + eps)
+                    lo = math.log(max(cfg.band_rel_share_lo, 0.25) + eps)
+                    hi = math.log(cfg.band_rel_share_hi + eps)
+                    buckets["band_rel_share"].append(band_hinge(val, lo, hi, cfg.band_rel_share_sd))
+                else:
+                    buckets["band_rel_share"].append(
+                        band_hinge(rel_share, cfg.band_rel_share_lo, cfg.band_rel_share_hi, cfg.band_rel_share_sd))
             # Single-utterance tail guard past human utterance_tokens k=2 upper (35 tokens).
             over = torch.relu(runa - cfg.band_max_utt_tokens) / max(cfg.band_max_utt_sd, 1e-6)
             if bool((over > 0).any()):
@@ -391,12 +435,17 @@ def band_speaking_loss(q, p_other, spk_agent, spk_group, state, cfg: RewardConfi
             buckets["band_interrupt"].append(
                 band_hinge(int_rate, None, cfg.band_interrupt_hi, cfg.band_interrupt_sd))
 
-        # Day silence fraction: mean_c prod_{a in c} (1 - q_{a,c}).
+        # Day silence fraction: mean_c prod_{a in c} (1 - q_{a,c}), zeroed on columns with a
+        # mid-sentence (unrecorded) speaker so --turn_end sentence doesn't hallucinate silence.
         grps = spk_group[m_d]
         uniq_g, inv = torch.unique(grps, return_inverse=True)
         log_q = torch.log1p(-q[m_d].clamp(0.0, 1.0 - 1e-6))
         col_log_quiet = torch.zeros(uniq_g.numel(), device=q.device, dtype=q.dtype).index_add_(0, inv, log_q)
-        sil_frac = torch.exp(col_log_quiet).mean()
+        col_quiet = torch.exp(col_log_quiet)
+        if any_forced is not None:
+            col_forced = torch.zeros(uniq_g.numel(), device=q.device, dtype=q.dtype).index_add_(0, inv, any_forced[m_d])
+            col_quiet = torch.where(col_forced > 0.5, torch.zeros_like(col_quiet), col_quiet)
+        sil_frac = col_quiet.mean()
         buckets["band_silence"].append(band_hinge(sil_frac, None, cfg.band_silence_hi, cfg.band_silence_sd))
 
     total = zero

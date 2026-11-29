@@ -143,6 +143,19 @@ def add_game_args(p):
     p.add_argument("--rescue_end_after", type=int, default=3,
                    help="The Nth time the silence reaches --rescue_after columns ends the day's "
                         "discussion instead of rescuing it (same convention as model/generation.py).")
+    p.add_argument("--rescue_pick", choices=["argmax", "sample"], default="argmax",
+                   help="free mode: who a rescue makes speak. argmax (default): the living player with the "
+                        "highest P(speak) (always the same seat once the policy is quiet). sample: a living "
+                        "player drawn with probability proportional to P(speak).")
+    p.add_argument("--turn_end", choices=["speak", "sentence"], default="speak",
+                   help="free mode. speak (default): an utterance ends the first column its speaker's "
+                        "activity head says not to speak, at any token. sentence: while the last spoken "
+                        "token does not end a sentence (. ? !) the speaker keeps the floor without a "
+                        "speak decision (nothing recorded for RL), up to --free_turn_tokens; the head "
+                        "decides only at sentence boundaries, so it cannot cut a sentence in half.")
+    p.add_argument("--free_turn_tokens", type=int, default=40,
+                   help="free mode with --turn_end sentence: longest an utterance may run waiting for a "
+                        "sentence end.")
     p.add_argument("--max_discussion_columns", type=int, default=600,
                    help="free mode: safety cap on columns per day's discussion (0 = no cap).")
     p.add_argument("--discussion_rounds", type=int, default=2, help="turns mode: times around the table.")
@@ -686,6 +699,11 @@ def plurality(targets):
     return tally, sorted(c for c, count in tally.items() if count == top)
 
 
+def _ends_sentence(tokenizer, token_id):
+    """Whether a spoken token closes a sentence (``--turn_end sentence``)."""
+    return tokenizer.decode([token_id]).rstrip().rstrip("\"')]").endswith((".", "?", "!"))
+
+
 def free_discussion(table, alive, speaker, tokenizer, args, quiet_columns, on_utterance, rec=None, day=0):
     """Let the model run the conversation itself.
 
@@ -727,8 +745,13 @@ def free_discussion(table, alive, speaker, tokenizer, args, quiet_columns, on_ut
             rescues += 1
             if rescues >= args.rescue_end_after:
                 break
-            # Rescue: the most willing living agent must say something.
-            seat = max(alive, key=lambda s: float(activity[s]))
+            # Rescue: a willing living agent must say something (the most willing, or one drawn
+            # with probability proportional to P(speak) when --rescue_pick sample).
+            if getattr(args, "rescue_pick", "argmax") == "sample":
+                weights = torch.stack([torch.sigmoid(activity[s]) for s in alive]).clamp(min=1e-6)
+                seat = alive[int(torch.multinomial(weights, 1))]
+            else:
+                seat = max(alive, key=lambda s: float(activity[s]))
             token_id, logp, penalized, banned = speaker.sample(
                 table.logits[0, seat], [], extra_banned=speaker.yield_ids())
             if rec is not None:
@@ -741,16 +764,22 @@ def free_discussion(table, alive, speaker, tokenizer, args, quiet_columns, on_ut
         else:
             bias = args.silence_ramp * max(0, silent - args.silence_ramp_start) if silent else 0.0
             for seat in alive:
-                logit = activity[seat] + bias
-                if args.speak_sampling == "bernoulli":
-                    scaled = logit / args.activity_temperature
-                    speak = bool(torch.rand((), device=scaled.device) < torch.sigmoid(scaled))
-                    logp_speak = float(F.logsigmoid(scaled if speak else -scaled))
-                else:
-                    speak, logp_speak = float(torch.sigmoid(logit)) > args.activity_threshold, 0.0
                 mid_turn = open_turn.get(seat, -1)
-                speak_idx = (rec.speak(seat, src, int(speak), logp_speak, day, turn=mid_turn, bias=bias)
-                             if rec is not None else None)
+                if (getattr(args, "turn_end", "speak") == "sentence" and seat in open_utts
+                        and len(open_utts[seat]) < args.free_turn_tokens
+                        and not _ends_sentence(tokenizer, open_utts[seat][-1])):
+                    # Mid-sentence: the speaker keeps the floor; no speak decision, nothing recorded.
+                    speak, speak_idx = True, None
+                else:
+                    logit = activity[seat] + bias
+                    if args.speak_sampling == "bernoulli":
+                        scaled = logit / args.activity_temperature
+                        speak = bool(torch.rand((), device=scaled.device) < torch.sigmoid(scaled))
+                        logp_speak = float(F.logsigmoid(scaled if speak else -scaled))
+                    else:
+                        speak, logp_speak = float(torch.sigmoid(logit)) > args.activity_threshold, 0.0
+                    speak_idx = (rec.speak(seat, src, int(speak), logp_speak, day, turn=mid_turn, bias=bias)
+                                 if rec is not None else None)
                 if not speak:
                     continue
                 token_id, logp, penalized, banned = speaker.sample(table.logits[0, seat], open_utts.get(seat, []))
@@ -761,7 +790,8 @@ def free_discussion(table, alive, speaker, tokenizer, args, quiet_columns, on_ut
                     if turn < 0 and not yielded:  # first token of a new utterance
                         turn = rec.begin_turn(seat, table.seq_len, "discussion", day)
                         open_turn[seat] = turn
-                    rec.speaks[speak_idx]["turn"] = turn
+                    if speak_idx is not None:
+                        rec.speaks[speak_idx]["turn"] = turn
                     rec.token(seat, src, token_id, logp, turn, penalized, banned)
                 if not yielded:
                     column[seat] = token_id

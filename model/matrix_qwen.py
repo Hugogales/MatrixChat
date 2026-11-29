@@ -523,6 +523,7 @@ class MatrixQwenForCausalLM(nn.Module):
         agent_visibility: Optional[torch.Tensor] = None,
         hidden_layers: tuple[int, ...] = (),
         hidden_positions: Optional[torch.LongTensor] = None,  # [U] flat positions
+        detach_activity_conv: bool = False,
     ) -> dict[str, Any]:
         """Teacher-forced pass that computes vocab logits only where needed.
 
@@ -555,6 +556,11 @@ class MatrixQwenForCausalLM(nn.Module):
             "logits": outputs.logits,
             "activity_logits": self.unflatten_scalar(flat_activity_logits, num_agents=a, seq_len=t),
         }
+        if detach_activity_conv:
+            flat_act_det = self.activity_head(
+                flat_hidden.detach().to(self.activity_head.weight.dtype)
+            ).squeeze(-1)
+            result["activity_logits_detached"] = self.unflatten_scalar(flat_act_det, num_agents=a, seq_len=t)
         if hidden_layers:
             if hidden_positions is None:
                 raise ValueError("hidden_positions is required with hidden_layers")

@@ -394,6 +394,82 @@ class Table:
                 torch.cat([priv0, priv], dim=2))
 
 
+class DualTable:
+    """Two lockstep :class:`Table` instances sharing one game matrix for cross-play.
+
+    Every committed column is pushed to both models' KV caches so both policies
+    see the identical conversation history and visibility mask, while each seat
+    samples its next content token and speak logit from its assigned policy
+    (``seat_policy[seat]`` in ``{0, 1}``).
+    """
+
+    def __init__(self, model_a, model_b, seat_policy, tokenizer, input_ids, activity, private, visibility):
+        self.seat_policy = tuple(int(p) for p in seat_policy)
+        self.num_agents = input_ids.shape[1]
+        self.tokenizer = tokenizer
+        dev_a = next(model_a.parameters()).device
+        dev_b = next(model_b.parameters()).device
+        self.device = dev_a
+        self.tables = (
+            Table(
+                model_a, tokenizer,
+                input_ids.to(dev_a), activity.to(dev_a),
+                private.to(dev_a) if private is not None else None,
+                visibility.to(dev_a) if visibility is not None else None,
+            ),
+            Table(
+                model_b, tokenizer,
+                input_ids.to(dev_b), activity.to(dev_b),
+                private.to(dev_b) if private is not None else None,
+                visibility.to(dev_b) if visibility is not None else None,
+            ),
+        )
+        self.abort_check = None
+        self._sync()
+
+    def _sync(self):
+        t0, t1 = self.tables
+        logits = t0.logits.clone()
+        activity = t0.activity.clone()
+        l1 = t1.logits.to(device=self.device, dtype=logits.dtype)
+        a1 = t1.activity.to(device=self.device, dtype=activity.dtype)
+        for seat, pol in enumerate(self.seat_policy):
+            if pol == 1:
+                logits[:, seat] = l1[:, seat]
+                activity[:, seat] = a1[:, seat]
+        self.logits = logits
+        self.activity = activity
+
+    @property
+    def seq_len(self):
+        return self.tables[0].seq_len
+
+    def push_column(self, tokens, private=False):
+        if self.abort_check is not None:
+            self.abort_check()
+        for t in self.tables:
+            t.push_column(tokens, private=private)
+        self._sync()
+
+    def push(self, speaker, token_id, private=False):
+        self.push_column({speaker: token_id}, private=private)
+
+    def say(self, speaker, text, private=False):
+        ids = self.tokenizer(text, add_special_tokens=False)["input_ids"]
+        for token_id in ids:
+            self.push(speaker, token_id, private=private)
+        return list(ids)
+
+    def fork(self):
+        twin = copy.copy(self)
+        twin.tables = (self.tables[0].fork(), self.tables[1].fork())
+        twin._sync()
+        return twin
+
+    def matrix(self):
+        return self.tables[0].matrix()
+
+
 # ----------------------------------------------------------------------------
 # Action recording
 # ----------------------------------------------------------------------------
@@ -820,7 +896,7 @@ def check_winner(alive, roles, rule="all_dead"):
 
 
 def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, name_pool=None,
-              abort_check=None):
+              abort_check=None, opponent_model=None, opponent_roles=()):
     """Play one game. Returns a JSON-able result dict.
 
     The result holds the transcript (``phases``), the outcome, and ``events``
@@ -828,6 +904,8 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
     With ``record=True`` it also holds ``rollout``: the full game matrix and
     every sampled action (see the module docstring). ``abort_check`` is
     called before every new column; an exception it raises abandons the game.
+    When ``opponent_model`` is given, seats whose role is in ``opponent_roles``
+    are controlled by ``opponent_model`` and all other seats by ``model``.
     """
     from scripts.eval.evaluate_checkpoint_suite import _build_multiturn_inputs
 
@@ -871,7 +949,13 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
         log(f"  agent {i}: {names[i]:<10} role card (private): {cards[i]!r}")
 
     inp, mask, private_mask, visibility = _build_multiturn_inputs(tokenizer, prelude, n, device)
-    table = Table(model, tokenizer, inp, mask, private_mask, visibility)
+    seat_policy = None
+    if opponent_model is not None:
+        opp_set = set(opponent_roles)
+        seat_policy = [1 if roles[i] in opp_set else 0 for i in range(n)]
+        table = DualTable(model, opponent_model, seat_policy, tokenizer, inp, mask, private_mask, visibility)
+    else:
+        table = Table(model, tokenizer, inp, mask, private_mask, visibility)
     table.abort_check = abort_check  # checked before every column (e.g. yield the GPU)
 
     alive = list(range(n))
@@ -1063,6 +1147,8 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
                    "discussion_spans": discussion_spans, "num_players": n,
                    "roles": roles, "winner": winner, "names": names, "werewolves_win": rule},
     }
+    if seat_policy is not None:
+        result["seat_policies"] = ["opponent" if p else "primary" for p in seat_policy]
     if record:
         input_ids, activity, private = table.matrix()
         result["rollout"] = {

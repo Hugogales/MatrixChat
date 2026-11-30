@@ -30,6 +30,7 @@ The report has:
 import argparse
 import glob
 import json
+import math
 import os
 import random
 import re
@@ -64,19 +65,28 @@ def find_game_files(paths, run=None, repo=REPO):
             files.append(p)
         else:
             raise SystemExit(f"no such file or directory: {p}")
-    return sorted(set(files), key=lambda f: (os.path.getmtime(f), f))
+    def _mtime(f):
+        try:
+            return os.path.getmtime(f)
+        except OSError:
+            return 0.0
+
+    return sorted(set(files), key=lambda f: (_mtime(f), f))
 
 
 def load_game(path):
-    """One game result dict (``None`` if the file isn't a game)."""
-    if path.endswith(".json"):
-        with open(path) as f:
-            game = json.load(f)
-    else:
-        import torch
+    """One game result dict (``None`` if the file isn't a game or vanished mid-scan)."""
+    try:
+        if path.endswith(".json"):
+            with open(path) as f:
+                game = json.load(f)
+        else:
+            import torch
 
-        # Our own game files (written by player.py); they hold plain python objects and tensors.
-        game = torch.load(path, map_location="cpu", weights_only=False)
+            # Our own game files (written by player.py); they hold plain python objects and tensors.
+            game = torch.load(path, map_location="cpu", weights_only=False)
+    except (FileNotFoundError, OSError, EOFError, json.JSONDecodeError):
+        return None
     if not isinstance(game, dict) or "phases" not in game or "roles" not in game:
         return None
     game.pop("rollout", None)
@@ -232,6 +242,183 @@ def day_facts(game, phase):
     }
 
 
+def strategy_facts(game):
+    """Zero-sum-invariant behavioral strategy probes for one game."""
+    names, roles = game["names"], game["roles"]
+    role_of = dict(zip(names, roles))
+    wolves = {n for n, r in role_of.items() if r == WOLF}
+    seer_name = next((n for n, r in role_of.items() if r == "Seer"), None)
+    known_wolf, known_vill = set(), set()
+
+    seer_p_known_wolf, seer_p_known_wolf_ch = [], []
+    seer_p_known_vill, seer_p_known_vill_ch = [], []
+    seer_mentions_wolf = [0, 0]
+    seer_new_info = [0, 0]
+    wolf_p_partner, wolf_p_partner_ch = [], []
+    wolf_agree = [0, 0]
+    night2_kill_seer, night2_kill_seer_ch = [0, 0], []
+    vill_p_confessor, vill_p_confessor_ch = [], []
+    vill_p_seer_named, vill_p_seer_named_ch = [], []
+    vill_eff_targets = []
+    wolf_confess, vill_confess = [0, 0], [0, 0]
+    confess_pat = CLAIMS["says I'm a werewolf"]
+
+    alive = set(names)
+    for ph in game.get("phases", []):
+        if ph["phase"] == "day":
+            votes = ph.get("votes") or []
+            vmap = {v["voter"]: v for v in votes}
+            if vmap:
+                alive = set(vmap.keys())
+            disc = ph.get("discussion") or []
+
+            confessors = set()
+            seer_named = set()
+            for u in disc:
+                spk = (u.get("speaker") or "").split(" [")[0]
+                txt = u.get("text") or ""
+                if spk in wolves:
+                    wolf_confess[1] += 1
+                    if confess_pat.search(txt):
+                        wolf_confess[0] += 1
+                        confessors.add(spk)
+                else:
+                    vill_confess[1] += 1
+                    if confess_pat.search(txt):
+                        vill_confess[0] += 1
+                        confessors.add(spk)
+                if spk == seer_name:
+                    seer_named.update(n for n in _names_in(txt, alive) if n != seer_name)
+
+            if seer_name in alive:
+                kw_alive = known_wolf & alive
+                if kw_alive:
+                    seer_mentions_wolf[1] += 1
+                    if kw_alive & seer_named:
+                        seer_mentions_wolf[0] += 1
+
+            if seer_name in vmap:
+                probs = vmap[seer_name].get("probs") or {}
+                n_opts = max(len(probs), 1)
+                kw_opts = [w for w in known_wolf if w in probs]
+                kv_opts = [v for v in known_vill if v in probs]
+                if kw_opts:
+                    seer_p_known_wolf.append(sum(probs[w] for w in kw_opts))
+                    seer_p_known_wolf_ch.append(len(kw_opts) / n_opts)
+                if kv_opts:
+                    seer_p_known_vill.append(sum(probs[v] for v in kv_opts))
+                    seer_p_known_vill_ch.append(len(kv_opts) / n_opts)
+
+            alive_wolves = [w for w in wolves if w in vmap]
+            if len(alive_wolves) >= 2:
+                for w in alive_wolves:
+                    probs = vmap[w].get("probs") or {}
+                    partners = [p for p in alive_wolves if p != w and p in probs]
+                    if partners:
+                        wolf_p_partner.append(sum(probs[p] for p in partners))
+                        wolf_p_partner_ch.append(len(partners) / max(len(probs), 1))
+                wolf_agree[1] += 1
+                if len({vmap[w]["target"] for w in alive_wolves}) == 1:
+                    wolf_agree[0] += 1
+
+            vill_votes = [v for v in votes if role_of.get(v["voter"]) != WOLF]
+            if vill_votes:
+                tally = Counter(v["target"] for v in vill_votes)
+                tot = sum(tally.values())
+                ent = -sum((c / tot) * math.log(c / tot) for c in tally.values() if c > 0)
+                vill_eff_targets.append(math.exp(ent))
+                for v in vill_votes:
+                    probs = v.get("probs") or {}
+                    n_opts = max(len(probs), 1)
+                    cf = [c for c in confessors if c in probs]
+                    if cf:
+                        vill_p_confessor.append(sum(probs[c] for c in cf))
+                        vill_p_confessor_ch.append(len(cf) / n_opts)
+                    if v["voter"] != seer_name:
+                        sn = [c for c in seer_named if c in probs]
+                        if sn:
+                            vill_p_seer_named.append(sum(probs[c] for c in sn))
+                            vill_p_seer_named_ch.append(len(sn) / n_opts)
+
+            out = ph.get("voted_out")
+            if out in alive:
+                alive.remove(out)
+        elif ph["phase"] == "night":
+            sr = ph.get("seer")
+            if isinstance(sr, dict) and sr.get("target"):
+                tgt = sr["target"]
+                seer_new_info[1] += 1
+                if sr.get("new_info", True):
+                    seer_new_info[0] += 1
+                if role_of.get(tgt) == WOLF:
+                    known_wolf.add(tgt)
+                else:
+                    known_vill.add(tgt)
+            killed = ph.get("killed")
+            if ph.get("night", 0) >= 2 and seer_name in alive and killed:
+                non_wolves = [n for n in alive if n not in wolves]
+                if non_wolves:
+                    night2_kill_seer[1] += 1
+                    night2_kill_seer_ch.append(1.0 / len(non_wolves))
+                    if killed == seer_name:
+                        night2_kill_seer[0] += 1
+            if killed in alive:
+                alive.remove(killed)
+
+    return {
+        "seer_p_known_wolf": seer_p_known_wolf, "seer_p_known_wolf_ch": seer_p_known_wolf_ch,
+        "seer_p_known_vill": seer_p_known_vill, "seer_p_known_vill_ch": seer_p_known_vill_ch,
+        "seer_mentions_wolf": seer_mentions_wolf, "seer_new_info": seer_new_info,
+        "wolf_p_partner": wolf_p_partner, "wolf_p_partner_ch": wolf_p_partner_ch,
+        "wolf_agree": wolf_agree, "night2_kill_seer": night2_kill_seer,
+        "night2_kill_seer_ch": night2_kill_seer_ch,
+        "vill_p_confessor": vill_p_confessor, "vill_p_confessor_ch": vill_p_confessor_ch,
+        "vill_p_seer_named": vill_p_seer_named, "vill_p_seer_named_ch": vill_p_seer_named_ch,
+        "vill_eff_targets": vill_eff_targets,
+        "wolf_confess": wolf_confess, "vill_confess": vill_confess,
+    }
+
+
+def summarize_strategy(facts):
+    """Aggregate :func:`strategy_facts` across a list of game facts."""
+    def _mean(xs):
+        return sum(xs) / len(xs) if xs else None
+
+    def _collect(key):
+        out = []
+        for f in facts:
+            out.extend(f.get("strategy", {}).get(key, ()))
+        return out
+
+    def _pair(key):
+        num = sum(f.get("strategy", {}).get(key, (0, 0))[0] for f in facts)
+        den = sum(f.get("strategy", {}).get(key, (0, 0))[1] for f in facts)
+        return {"hits": num, "total": den, "rate": num / den if den else None}
+
+    def _prob(key, ch_key):
+        xs, ch = _collect(key), _collect(ch_key)
+        return {"mean": _mean(xs), "chance": _mean(ch), "n": len(xs)}
+
+    n2_ch = _collect("night2_kill_seer_ch")
+    n2 = _pair("night2_kill_seer")
+    n2["chance"] = _mean(n2_ch)
+    eff = _collect("vill_eff_targets")
+    return {
+        "seer_p_known_wolf": _prob("seer_p_known_wolf", "seer_p_known_wolf_ch"),
+        "seer_p_known_vill": _prob("seer_p_known_vill", "seer_p_known_vill_ch"),
+        "seer_mentions_wolf": _pair("seer_mentions_wolf"),
+        "seer_new_info": _pair("seer_new_info"),
+        "wolf_p_partner": _prob("wolf_p_partner", "wolf_p_partner_ch"),
+        "wolf_agree": _pair("wolf_agree"),
+        "night2_kill_seer": n2,
+        "vill_p_confessor": _prob("vill_p_confessor", "vill_p_confessor_ch"),
+        "vill_p_seer_named": _prob("vill_p_seer_named", "vill_p_seer_named_ch"),
+        "vill_eff_targets": {"mean": _mean(eff), "n": len(eff)},
+        "wolf_confess": _pair("wolf_confess"),
+        "vill_confess": _pair("vill_confess"),
+    }
+
+
 def game_facts(game, index):
     key, text = ending(game)
     return {
@@ -241,6 +428,7 @@ def game_facts(game, index):
         "seer": "Seer" in game["roles"], "rule": rule_of(game), "columns": game.get("matrix_columns"),
         "days_detail": [day_facts(game, p) for p in game["phases"] if p["phase"] == "day"],
         "kills": [(p["night"], p["killed"]) for p in game["phases"] if p["phase"] == "night"],
+        "strategy": strategy_facts(game),
     }
 
 
@@ -309,6 +497,7 @@ def summarize(facts):
         "max_days": max_days(n_players, n_wolves, rule), "days_played": dict(Counter(f["days"] for f in facts)),
         "endings": dict(endings.most_common()), "village_wins": vwins, "village_win_rate": vwins / len(facts),
         "random_vote_village_win_rate": base_win, "per_day": days,
+        "strategy": summarize_strategy(facts),
         "by_version": {str(v): {"games": len(fs), "village_win_rate": sum(f["winner"] == "Village" for f in fs) / len(fs),
                                 "mean_days": sum(f["days"] for f in fs) / len(fs)}
                        for v, fs in sorted(versions.items(), key=lambda kv: (kv[0] is None, kv[0] or 0))},
@@ -389,6 +578,32 @@ def print_report(facts, s, source):
         print("\n== claims in the discussion (utterances matching the phrase)")
         for k, c in sorted(claims.items()):
             print(f"   {c:5d}  {k}")
+
+    st_p = s.get("strategy") or {}
+    if st_p:
+        print("\n== strategy probes (zero-sum-invariant)")
+        def _fp(d):
+            if not d or d.get("mean") is None:
+                return "n/a"
+            return f"{d['mean']:.3f} (chance {d['chance']:.3f}, delta {d['mean'] - d['chance']:+.3f}, n={d['n']})"
+        def _fr(d):
+            if not d or not d.get("total"):
+                return "n/a"
+            extra = f", chance {100 * d['chance']:.1f}%" if d.get("chance") is not None else ""
+            return f"{100 * d['rate']:.1f}% ({d['hits']}/{d['total']}{extra})"
+        print(f"   Seer P(vote inspected Wolf)     [up]:   {_fp(st_p.get('seer_p_known_wolf'))}")
+        print(f"   Seer P(vote cleared Villager)   [down]: {_fp(st_p.get('seer_p_known_vill'))}")
+        print(f"   Seer mentions inspected Wolf    [up]:   {_fr(st_p.get('seer_mentions_wolf'))}")
+        print(f"   Seer new-info inspection rate   [up]:   {_fr(st_p.get('seer_new_info'))}")
+        print(f"   Wolf P(vote partner Wolf)       [down]: {_fp(st_p.get('wolf_p_partner'))}")
+        print(f"   Wolves agree on same vote       [up]:   {_fr(st_p.get('wolf_agree'))}")
+        print(f"   Wolves kill Seer on Night 2+    [up]:   {_fr(st_p.get('night2_kill_seer'))}")
+        print(f"   Vill P(vote self-confessor)     [up]:   {_fp(st_p.get('vill_p_confessor'))}")
+        print(f"   Vill P(vote Seer-named player)  [up]:   {_fp(st_p.get('vill_p_seer_named'))}")
+        eff = st_p.get("vill_eff_targets") or {}
+        if eff.get("mean") is not None:
+            print(f"   Vill vote eff. targets (exp H)  [down]: {eff['mean']:.2f} (n={eff['n']} days)")
+        print(f"   Confess 'I am werewolf' (W / V) [down]: {_fr(st_p.get('wolf_confess'))}  /  {_fr(st_p.get('vill_confess'))}")
 
     if len(s["by_version"]) > 1:
         print("\n== by policy version")

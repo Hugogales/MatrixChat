@@ -698,3 +698,108 @@ def test_conv_grad_scope_activity_only_blocks_lora_grad(tiny_policy):
                     if "lora_" in n and p.grad is not None)
     assert act_grad > 0.0
     assert lora_grad == 0.0
+
+
+def test_dual_table_routes_logits_and_activity_by_seat(tiny_policy):
+    """DualTable keeps two KV caches in lockstep and slices logits/activity per seat."""
+    import copy
+    from training.werewolf_rl.game import DualTable
+
+    model_a = tiny_policy
+    model_b = copy.deepcopy(tiny_policy)
+    with torch.no_grad():
+        for p in model_b.parameters():
+            p.add_(0.25)
+    tok = WordTokenizer(512)
+    inp = torch.tensor([[[1, 2], [3, 4], [5, 6]]], dtype=torch.long)
+    act = torch.ones_like(inp, dtype=torch.bool)
+    priv = torch.zeros_like(inp, dtype=torch.bool)
+    vis = torch.ones(1, 3, 3, dtype=torch.bool)
+    dt = DualTable(model_a, model_b, [0, 1, 0], tok, inp, act, priv, vis)
+    assert torch.allclose(dt.logits[:, 0], dt.tables[0].logits[:, 0])
+    assert torch.allclose(dt.logits[:, 1], dt.tables[1].logits[:, 1])
+    assert torch.allclose(dt.activity[:, 1], dt.tables[1].activity[:, 1])
+    assert not torch.allclose(dt.logits[:, 1], dt.tables[0].logits[:, 1])
+    dt.push_column({0: 7, 2: 8})
+    assert dt.tables[0].seq_len == dt.tables[1].seq_len == 3
+    forked = dt.fork()
+    forked.push(1, 9)
+    assert forked.seq_len == 4 and dt.seq_len == 3
+
+
+def test_strategy_probes_and_crossplay_summary(tmp_path):
+    """Verify zero-sum-invariant strategy probes and paired cross-play summary."""
+    import json
+    from scripts.eval.analyze_werewolf_games import game_facts, summarize
+    from scripts.eval.werewolf_crossplay import summarize_crossplay
+
+    fake_game = {
+        "game_seed": 100,
+        "names": ["Alice", "Bob", "Cara", "Dan", "Eve"],
+        "roles": ["Seer", "Werewolf", "Werewolf", "Villager", "Villager"],
+        "winner": "Village",
+        "days_played": 2,
+        "werewolves_win": "parity",
+        "matrix_columns": 200,
+        "villager_mean_p_vote_wolf": 0.65,
+        "villager_vote_chance": 0.50,
+        "phases": [
+            {
+                "phase": "day", "day": 1, "discussion_columns": 80, "discussion_hit_cap": False,
+                "discussion_rescues": 2,
+                "discussion": [
+                    {"speaker": "Bob [WOLF]", "text": "I'm a werewolf!"},
+                    {"speaker": "Alice [SEER]", "text": "We should watch Bob."},
+                ],
+                "votes": [
+                    {"voter": "Alice", "voter_role": "Seer", "target": "Bob",
+                     "probs": {"Bob": 0.8, "Cara": 0.1, "Dan": 0.05, "Eve": 0.05}},
+                    {"voter": "Bob", "voter_role": "Werewolf", "target": "Dan",
+                     "probs": {"Alice": 0.1, "Cara": 0.05, "Dan": 0.7, "Eve": 0.15}},
+                    {"voter": "Cara", "voter_role": "Werewolf", "target": "Dan",
+                     "probs": {"Alice": 0.1, "Bob": 0.15, "Dan": 0.6, "Eve": 0.15}},
+                    {"voter": "Dan", "voter_role": "Villager", "target": "Bob",
+                     "probs": {"Alice": 0.1, "Bob": 0.7, "Cara": 0.1, "Eve": 0.1}},
+                    {"voter": "Eve", "voter_role": "Villager", "target": "Bob",
+                     "probs": {"Alice": 0.1, "Bob": 0.6, "Cara": 0.2, "Eve": 0.0, "Dan": 0.1}},
+                ],
+                "voted_out": "Bob", "voted_out_role": "Werewolf",
+            },
+            {
+                "phase": "night", "night": 1,
+                "seer": {"seer": "Alice", "target": "Cara", "new_info": True},
+                "killed": "Dan",
+            },
+            {
+                "phase": "day", "day": 2, "discussion_columns": 60, "discussion_hit_cap": False,
+                "discussion_rescues": 2,
+                "discussion": [{"speaker": "Alice [SEER]", "text": "Cara is a werewolf!"}],
+                "votes": [
+                    {"voter": "Alice", "voter_role": "Seer", "target": "Cara", "probs": {"Cara": 0.9, "Eve": 0.1}},
+                    {"voter": "Cara", "voter_role": "Werewolf", "target": "Alice", "probs": {"Alice": 0.8, "Eve": 0.2}},
+                    {"voter": "Eve", "voter_role": "Villager", "target": "Cara", "probs": {"Alice": 0.2, "Cara": 0.8}},
+                ],
+                "voted_out": "Cara", "voted_out_role": "Werewolf",
+            },
+        ],
+    }
+    s = summarize([game_facts(fake_game, 1)])["strategy"]
+    assert s["seer_p_known_wolf"]["mean"] == pytest.approx(0.9)
+    assert s["seer_mentions_wolf"]["rate"] == pytest.approx(1.0)
+    assert s["wolf_p_partner"]["mean"] == pytest.approx(0.10)
+    assert s["wolf_agree"]["rate"] == pytest.approx(1.0)
+    assert s["wolf_confess"]["hits"] == 1
+    assert s["vill_p_confessor"]["mean"] == pytest.approx((0.8 + 0.7 + 0.6) / 3)
+
+    # Test paired crossplay summary
+    (tmp_path / "rl_village").mkdir()
+    (tmp_path / "rl_wolves").mkdir()
+    g_wolf_win = dict(fake_game, winner="Werewolves")
+    (tmp_path / "rl_village" / "seed_000100.json").write_text(json.dumps(fake_game))
+    (tmp_path / "rl_wolves" / "seed_000100.json").write_text(json.dumps(g_wolf_win))
+    out = summarize_crossplay(str(tmp_path))
+    p = out["paired"]["rl_village_vs_rl_wolves"]
+    assert p["shared_seeds"] == 1
+    assert p["rl_won_both_sides"] == 1
+    assert p["village_delta_pp"] == pytest.approx(100.0)
+

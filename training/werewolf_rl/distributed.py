@@ -343,7 +343,7 @@ class TrainerWorker:
             result = torch.load(paths[i], map_location="cpu", weights_only=False)
             exempt = exempt_token_ids(self.tokenizer, result["names"])
             self.games[key] = prepare_game(result, exempt, self.reward_cfg, self.max_agents,
-                                           self.args.num_players).to(self.device)
+                                           self.args.num_players, tokenizer=self.tokenizer).to(self.device)
         return self.games[key]
 
     def autocast(self):
@@ -718,7 +718,7 @@ class Leader:
         # Leader-side view of every game (CPU), for advantages, counts and logging.
         results = [torch.load(p, map_location="cpu", weights_only=False) for p in paths]
         games = [prepare_game(r, exempt_token_ids(w.tokenizer, r["names"]), w.reward_cfg, w.max_agents,
-                              args.num_players) for r in results]
+                              args.num_players, tokenizer=w.tokenizer) for r in results]
 
         phases = {"load": time.time() - t0}
         mark = time.time()

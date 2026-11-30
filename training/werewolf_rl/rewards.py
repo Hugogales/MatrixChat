@@ -72,6 +72,10 @@ class RewardConfig:
     # 0.03 matches the SFT run's lambda_repetition_penalty.
     lambda_rep: float = 0.03
     lambda_echo: float = 0.03
+    # Unlikelihood on off-table names (from RANDOM_NAME_POOL \ table_names) and
+    # non-existent One-Night-Ultimate-Werewolf role words (Tanner, Robber, ...).
+    # 0.0 = off (default for backward compatibility).
+    lambda_invalid_vocab: float = 0.0
     # Self-repetition = continuing a 4-gram the agent already said this game
     # (the plan's "within-agent repeated 4-grams").
     self_rep_ngram: int = 4
@@ -562,3 +566,123 @@ def _count_upto(sorted_cols, src):
         else:
             hi = mid
     return lo
+
+
+# Roles from One Night Ultimate Werewolf (present in the SFT dataset) that do NOT exist in
+# classic Werewolf RL (Villager / Seer / Werewolf).
+INVALID_ROLE_WORDS = (
+    "Tanner", "Robber", "Troublemaker", "Insomniac", "Drunk", "Hunter",
+    "Minion", "Mason", "Doppelganger", "Bodyguard", "Witch", "Cupid",
+)
+# Names in RANDOM_NAME_POOL that also occur as ordinary English words; never penalize these
+# as off-table names so normal English speech is never distorted.
+_ENGLISH_WORD_NAMES = frozenset({
+    "Amber", "Art", "Autumn", "Bailey", "Bill", "Blake", "Brooke", "Chase", "Christian",
+    "Clay", "Cole", "Crystal", "Daisy", "Dawn", "Dean", "Destiny", "Drew", "Earl", "Faith",
+    "Frank", "Gene", "Grace", "Grant", "Harmony", "Hazel", "Holly", "Hope", "Iris", "Jack",
+    "Jade", "Jasmine", "Joy", "June", "Justice", "King", "Lane", "Lily", "Major", "Mark",
+    "Max", "May", "Melody", "Miles", "Olive", "Paige", "Parker", "Pat", "Penny", "Piper",
+    "Prince", "Ray", "Reed", "Riley", "River", "Robin", "Rose", "Ruby", "Sage", "Savannah",
+    "Scarlett", "Sky", "Sterling", "Sue", "Summer", "Trinity", "Victor", "Violet", "Wade",
+    "Will", "Willow",
+})
+_INVALID_VOCAB_CACHE: dict = {}
+
+
+def _invalid_vocab_lookup(tokenizer):
+    """Cached per-tokenizer tokenization of pool names and ONUW role words."""
+    key = id(tokenizer)
+    cached = _INVALID_VOCAB_CACHE.get(key)
+    if cached is not None:
+        return cached
+    from data.adapters._names import RANDOM_NAME_POOL
+
+    def tok_ids(text):
+        return tuple(tokenizer(text, add_special_tokens=False)["input_ids"])
+
+    name_single = {}
+    for nm in RANDOM_NAME_POOL:
+        if nm in _ENGLISH_WORD_NAMES:
+            continue
+        ids = set()
+        for form in (nm, " " + nm):
+            seq = tok_ids(form)
+            if len(seq) == 1:
+                ids.add(seq[0])
+        if ids:
+            name_single[nm] = ids
+
+    role_single = set()
+    role_prefixes = {}  # tuple(prefix_ids) -> set(next_token_ids)
+    for rw in INVALID_ROLE_WORDS:
+        for variant in (rw, rw.lower()):
+            for form in (variant, " " + variant):
+                seq = tok_ids(form)
+                if len(seq) == 1:
+                    role_single.add(seq[0])
+                elif len(seq) >= 2:
+                    # Penalize the second token right after the first (e.g. ' Rob' -> 'ber',
+                    # ' Dr' -> 'unk', ' trouble' -> 'maker') and the final token after its prefix.
+                    role_prefixes.setdefault(seq[:1], set()).add(seq[1])
+                    if len(seq) > 2:
+                        role_prefixes.setdefault(seq[:-1], set()).add(seq[-1])
+
+    cached = (name_single, role_single, role_prefixes)
+    _INVALID_VOCAB_CACHE[key] = cached
+    return cached
+
+
+def invalid_vocab_targets(tokenizer, table_names, input_ids, activity, tokens):
+    """Targets for off-table name + non-existent ONUW role unlikelihood.
+
+    Returns ``(single_ids, multi_targets)``:
+    * ``single_ids``: sorted list of single-token vocab ids penalized at every token step
+      (unambiguous off-table names from ``RANDOM_NAME_POOL`` plus single-token ONUW roles,
+      excluding any token id belonging to a current table name).
+    * ``multi_targets``: list of token-id lists aligned with ``tokens`` for multi-token ONUW
+      role continuations (e.g. ``' Rob' -> 'ber'``, ``' Dr' -> 'unk'``) when an agent's
+      immediately preceding spoken tokens match the prefix.
+    """
+    name_single, role_single, role_prefixes = _invalid_vocab_lookup(tokenizer)
+    table_set = set(table_names)
+    table_ids = set()
+    for nm in table_names:
+        for form in (nm, " " + nm, nm.lower(), " " + nm.lower()):
+            table_ids.update(tokenizer(form, add_special_tokens=False)["input_ids"])
+
+    single = set(role_single)
+    for nm, ids in name_single.items():
+        if nm not in table_set:
+            single.update(ids)
+    single -= table_ids
+
+    if not role_prefixes or not tokens:
+        return sorted(single), [[] for _ in tokens]
+
+    max_plen = max(len(p) for p in role_prefixes)
+    input_ids = input_ids.cpu()
+    activity = activity.bool().cpu()
+    num_agents = activity.shape[0]
+    spoken = []
+    for a in range(num_agents):
+        cols = activity[a].nonzero().flatten().tolist()
+        spoken.append((cols, input_ids[a, cols].tolist()))
+
+    multi = []
+    for action in tokens:
+        a, src = action["agent"], action["src"]
+        cols, toks = spoken[a]
+        k = _count_upto(cols, src)
+        hits = set()
+        if k and cols[k - 1] == src:
+            hist = toks[:k]
+            for plen in range(1, min(max_plen, len(hist)) + 1):
+                # Require consecutive columns for multi-token prefix matches.
+                if plen > 1 and cols[k - 1] - cols[k - plen] != plen - 1:
+                    break
+                nxt = role_prefixes.get(tuple(hist[-plen:]))
+                if nxt:
+                    hits.update(nxt)
+        hits -= table_ids
+        multi.append(sorted(hits))
+    return sorted(single), multi

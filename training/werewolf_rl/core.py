@@ -275,6 +275,7 @@ def epoch_summary(totals, norm, kl_on_speak, conv_loss_mode="bands"):
         "self_rep": totals.get("self_rep", 0.0) / max(norm["tokens"], 1),
         "echo": totals.get("echo", 0.0) / max(norm["tokens"], 1),
         "filler": totals.get("filler", 0.0) / max(norm["tokens"], 1),
+        "invalid_vocab": totals.get("invalid_vocab", 0.0) / max(norm["tokens"], 1),
     }
     bands = {k: totals[k] / n_games for k in totals if k.startswith("band_")}
     if bands:

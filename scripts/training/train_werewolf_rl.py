@@ -216,7 +216,8 @@ def main(argv=None):
                                    name_pool=name_pool)
             results.append(result)
             exempt = exempt_token_ids(tokenizer, result["names"])
-            games.append(prepare_game(result, exempt, reward_cfg, max_agents, args.num_players).to(device))
+            games.append(prepare_game(result, exempt, reward_cfg, max_agents, args.num_players,
+                                      tokenizer=tokenizer).to(device))
         t_rollout = time.time() - t0
         torch.cuda.empty_cache() if device.type == "cuda" else None
 

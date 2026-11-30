@@ -803,3 +803,91 @@ def test_strategy_probes_and_crossplay_summary(tmp_path):
     assert p["rl_won_both_sides"] == 1
     assert p["village_delta_pp"] == pytest.approx(100.0)
 
+
+def test_fixed_names_table_rules_and_kill_order_name_only(tiny_policy):
+    model = tiny_policy
+    tok = WordTokenizer(512)
+    fixed = "Alice,Brian,Clara,David,Emily,Frank,Hannah"
+    args = game_args(
+        num_players=7, num_werewolves=2, seer=True, werewolves_win="parity",
+        fixed_names=fixed, table_rules_prompt=True, kill_order="name_only",
+        max_days=2, max_discussion_columns=8, reason_tokens=4,
+    )
+    # single_token_names respects --fixed_names automatically
+    pool = game_mod.single_token_names(tok, args)
+    assert pool == fixed.split(",")
+
+    # deal_roles shuffles fixed names across seats and injects the <system> table-rules line
+    _, names1, _, _, _, _, turns1 = game_mod.deal_roles(
+        7, 1, args.opener, num_werewolves=2, seer=True, name_pool=pool, table_rules_prompt=True,
+    )
+    _, names2, _, _, _, _, turns2 = game_mod.deal_roles(
+        7, 2, args.opener, num_werewolves=2, seer=True, name_pool=pool, table_rules_prompt=True,
+    )
+    assert set(names1) == set(pool) and set(names2) == set(pool)
+    assert names1 != names2
+    rules_turn = turns1[-2]["text"]
+    assert "Players in this game:" in rules_turn
+    assert "2 Werewolves, 1 Seer, 4 Villagers. No other roles exist." in rules_turn
+
+    # End-to-end play_game + prepare_game + evaluate_game + game_losses with kill_order=name_only
+    result = game_mod.play_game(model, tok, args, game_seed=11, record=True, log=lambda *a: None)
+    assert set(result["names"]) == set(pool)
+    nights = [ph for ph in result["phases"] if ph["phase"] == "night"]
+    assert nights, "expected at least one night phase"
+    for kv in nights[0]["kill_votes"]:
+        assert kv["text"].startswith("Tonight I want to kill ") and kv["text"].endswith(".")
+        assert "because" not in kv["text"]
+    days = [ph for ph in result["phases"] if ph["phase"] == "day"]
+    if len(days) >= 2:
+        assert "Alive:" in days[1]["opening"]
+
+    g = prepare_game(result, set(), RewardConfig(), max_agents=8, max_rounds=7, tokenizer=tok)
+    scfg = SamplingConfig(args.temperature, args.repetition_penalty, len(tok),
+                          args.activity_temperature, args.vote_temperature)
+    with torch.no_grad():
+        ev = evaluate_game(model, g, scfg, use_checkpoint=False)
+    diff = (ev["ch_logp"] - g.ch_logp_rollout).abs().max().item()
+    assert diff < 1e-4
+
+
+def test_invalid_vocab_unlikelihood_targets_and_gradient(tiny_policy):
+    from training.werewolf_rl.rewards import invalid_vocab_targets
+
+    # Use a fresh tiny tokenizer with enough vocab capacity for RANDOM_NAME_POOL + ONUW words
+    tok = WordTokenizer(1500)
+    table = ["Alice", "Brian", "Clara", "David", "Emily", "Frank", "Hannah"]
+    single_ids, multi = invalid_vocab_targets(
+        tok, table, torch.zeros((2, 4), dtype=torch.long), torch.zeros((2, 4), dtype=torch.bool), []
+    )
+    # Off-table unambiguous name ("Gavin") and ONUW role ("Tanner") must be penalized;
+    # table names ("Alice") and English-word names ("Grace") must NOT be penalized.
+    gavin_id = tok(" Gavin")["input_ids"][0]
+    tanner_id = tok(" Tanner")["input_ids"][0]
+    alice_id = tok(" Alice")["input_ids"][0]
+    grace_id = tok(" Grace")["input_ids"][0]
+    assert gavin_id in single_ids
+    assert tanner_id in single_ids
+    assert alice_id not in single_ids
+    assert grace_id not in single_ids
+
+    # Verify gradient flows through _token_chunk to suppress invalid token logits
+    from training.werewolf_rl.ppo import _token_chunk
+
+    V = 20
+    rows = torch.zeros(2, V, requires_grad=True)
+    ids = torch.tensor([1, 2])
+    zmask = torch.zeros(2, V, dtype=torch.bool)
+    inv_single = torch.tensor([5, 6])
+    inv_multi = torch.zeros(2, V, dtype=torch.bool)
+    inv_multi[1, 7] = True
+    scfg = SamplingConfig(1.0, 1.0, None, 1.0, 1.0)
+    _, _, _, _, inv_u = _token_chunk(rows, ids, zmask, zmask, zmask, zmask, zmask, inv_single, inv_multi, scfg)
+    assert (inv_u > 0).all()
+    assert inv_u[1].item() > inv_u[0].item()  # row 1 also penalizes multi-token id 7
+    inv_u.sum().backward()
+    assert rows.grad[0, 5].item() > 0 and rows.grad[0, 6].item() > 0
+    assert rows.grad[1, 7].item() > 0
+    assert rows.grad[0, 1].item() < 0  # non-invalid token pushed up relative to invalid ones
+
+

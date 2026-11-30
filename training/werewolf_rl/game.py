@@ -85,6 +85,13 @@ def add_game_args(p):
                    help="single_token (default): only names that are one token after every ballot prefix, "
                         "so a vote is an exact softmax over one token per candidate (required for RL "
                         "rollouts). all: the full name pool (multi-token names are scored by branching).")
+    p.add_argument("--fixed_names", default="",
+                   help="Optional comma-separated fixed cast of names (e.g. 'Alice,Brian,Clara,David,Emily,Frank,Hannah'), "
+                        "randomly shuffled across seats each game instead of drawing from RANDOM_NAME_POOL.")
+    p.add_argument("--table_rules_prompt", action="store_true",
+                   help="Inject a public <system> roster + exact role-count line right after intros "
+                        "('Players in this game: ... Roles in this game: ... No other roles exist.') "
+                        "and include the alive roster in Day 2+ death announcements.")
     p.add_argument("--werewolves_win", choices=["all_dead", "parity"], default="all_dead",
                    help="all_dead (default): the Werewolves win when every other player is dead, so the "
                         "game goes on until then or until every Werewolf is voted out. parity: they win "
@@ -174,6 +181,10 @@ def add_game_args(p):
     p.add_argument("--ballot_order", choices=["reason_first", "name_first"], default="reason_first",
                    help="reason_first: the voter reasons freely (the forced justification), THEN names a "
                         "suspect. name_first: name, then a post-hoc 'because ...'.")
+    p.add_argument("--kill_order", choices=["default", "name_first", "name_only"], default="default",
+                   help="Ballot order for Werewolf night kills: default = inherit --ballot_order; "
+                        "name_first = 'Tonight I want to kill X because ...'; "
+                        "name_only = 'Tonight I want to kill X.' (discrete choice only, no night chatter).")
     p.add_argument("--reason_tokens", type=int, default=40, help="Max generated tokens of ballot reasoning.")
     p.add_argument("--reason_sentences", type=int, default=2, help="reason_first: max sentences of reasoning.")
     p.add_argument("--blind_votes", action="store_true",
@@ -531,16 +542,37 @@ def name_token_ids(tokenizer, prefix, name):
     return full[len(pre):]
 
 
+def resolve_fixed_names(args):
+    """Parse ``args.fixed_names`` (if set) into a validated unique list of names."""
+    raw = (getattr(args, "fixed_names", "") or "").strip()
+    if not raw:
+        return None
+    fixed = [x.strip() for x in raw.split(",") if x.strip()]
+    n = getattr(args, "num_players", 0)
+    if len(fixed) < n or len(set(fixed)) != len(fixed):
+        raise ValueError(f"--fixed_names needs at least {n} unique names, got {fixed!r}")
+    return fixed
+
+
 def single_token_names(tokenizer, args, pool=RANDOM_NAME_POOL):
-    """Names that are one clean token after every prefix a ballot can use."""
+    """Names that are one clean token after every prefix a ballot can use.
+
+    When ``pool`` is the default pool and ``args.fixed_names`` is set, validates
+    and returns that exact fixed cast so every player/eval script honors it.
+    """
+    fixed = resolve_fixed_names(args) if pool is RANDOM_NAME_POOL else None
+    src_pool = fixed if fixed is not None else pool
     prefixes = [lead + p for p in (args.vote_prefix, args.kill_prefix, args.seer_prefix) for lead in ("", " ")]
     keep = []
-    for name in pool:
+    for name in src_pool:
         try:
             if all(len(name_token_ids(tokenizer, pre, name)) == 1 for pre in prefixes):
                 keep.append(name)
         except ValueError:
             continue
+    if fixed is not None and len(keep) != len(fixed):
+        bad = [nm for nm in fixed if nm not in set(keep)]
+        raise ValueError(f"--fixed_names not single-token after ballot prefixes: {bad}")
     return keep
 
 
@@ -558,7 +590,7 @@ def wrap_system(text, tag="system"):
 
 
 def deal_roles(num_players, game_seed, opener_text, plain_cards=False, num_werewolves=1, seer=False,
-               name_pool=RANDOM_NAME_POOL, system_tag="system"):
+               name_pool=RANDOM_NAME_POOL, system_tag="system", table_rules_prompt=False):
     """Return ``(rng, names, roles, wolves, opener, cards, turns)`` for one game.
 
     Werewolf cards are visible to every Werewolf (and so is all later private
@@ -599,6 +631,15 @@ def deal_roles(num_players, game_seed, opener_text, plain_cards=False, num_werew
         turns.append({"speaker": i, "text": f"Hi, I'm {names[i]}.", "visible_to": None})
         visible_to = [w for w in wolves if w != i] if i in wolves else []  # [] = owner only
         turns.append({"speaker": i, "text": cards[i], "visible_to": visible_to})
+    if table_rules_prompt:
+        n_vill = num_players - num_werewolves - (1 if seer else 0)
+        parts = [f"{num_werewolves} Werewol{'ves' if num_werewolves != 1 else 'f'}"]
+        if seer:
+            parts.append("1 Seer")
+        parts.append(f"{n_vill} Villager{'s' if n_vill != 1 else ''}")
+        rules = (f"Players in this game: {', '.join(names)}. "
+                 f"Roles in this game: {', '.join(parts)}. No other roles exist.")
+        turns.append({"speaker": opener, "text": wrap_system(rules, system_tag), "visible_to": None})
     turns.append({"speaker": opener, "text": opener_text, "visible_to": None})
     return rng, names, roles, wolves, opener, cards, turns
 
@@ -749,12 +790,16 @@ def cast_ballot(booth, voter, prefix_text, candidates, names, tokenizer, speaker
         return prefix + candidate_ids[pick], candidates[pick], {
             names[c]: round(float(p), 3) for c, p in zip(candidates, probs)}
 
-    if (order or args.ballot_order) == "reason_first":
+    eff_order = order or args.ballot_order
+    if eff_order == "reason_first":
         reason = continue_turn(booth, speaker, voter, [], args.reason_tokens, args.reason_sentences,
                                private=private, rec=rec, turn=turn)
         lead = " " if reason else ""
         named, target, probs = pick_name(lead)
         tokens = reason + named + booth.say(voter, ".", private=private)
+    elif eff_order == "name_only":
+        named, target, probs = pick_name("")
+        tokens = named + booth.say(voter, ".", private=private)
     else:
         named, target, probs = pick_name("")
         because = booth.say(voter, " because", private=private)
@@ -914,11 +959,16 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
     n = args.num_players
     rule = getattr(args, "werewolves_win", "parity")  # configs written before the option: the old rule
     sys_tag = getattr(args, "system_tag", "system")
+    table_rules = bool(getattr(args, "table_rules_prompt", False))
     if name_pool is None:
-        name_pool = single_token_names(tokenizer, args) if args.name_pool == "single_token" else RANDOM_NAME_POOL
+        fixed = resolve_fixed_names(args)
+        if args.name_pool == "single_token":
+            name_pool = single_token_names(tokenizer, args)
+        else:
+            name_pool = fixed if fixed is not None else RANDOM_NAME_POOL
     rng, names, roles, wolves, opener, cards, prelude = deal_roles(
         n, game_seed, args.opener, plain_cards=args.plain_cards, num_werewolves=args.num_werewolves,
-        seer=args.seer, name_pool=name_pool, system_tag=sys_tag,
+        seer=args.seer, name_pool=name_pool, system_tag=sys_tag, table_rules_prompt=table_rules,
     )
     # Same pause encoding as training: a pause of d seconds -> ceil(d - 1) silent columns (max 8).
     quiet_columns = max(1, _pause_columns(args.quiet_seconds, ConvertConfig()))
@@ -982,7 +1032,10 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
         else:
             fresh = [s for s in alive if s not in openers_used]
             day_opener = rng.choice(fresh or [s for s in alive if s != openers_used[-1]] or alive)
-            death_text = wrap_system(args.death_announcement.format(dead=names[killed]), sys_tag)
+            death_msg = args.death_announcement.format(dead=names[killed])
+            if table_rules:
+                death_msg += f" Alive: {', '.join(names[s] for s in alive)}."
+            death_text = wrap_system(death_msg, sys_tag)
             opening = death_text + " " + args.opener
             table.say(day_opener, opening)
         openers_used.append(day_opener)
@@ -1099,9 +1152,11 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
         log(f"\n--- night {day} (private to Werewolves) ---")
         say_line(night_wolves[0], night_text)
         kill_votes = []
+        k_order = getattr(args, "kill_order", "default")
+        kill_ballot_order = None if k_order == "default" else k_order
         for wolf in night_wolves:
             v = cast_ballot(table, wolf, args.kill_prefix, targets, names, tokenizer, speaker, args,
-                            private=True, rec=rec, kind="kill", day=day)
+                            private=True, order=kill_ballot_order, rec=rec, kind="kill", day=day)
             kill_votes.append(v)
             say_line(wolf, v["text"])
             log(f"    P(kill): {v['probs']}")

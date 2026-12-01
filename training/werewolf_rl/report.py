@@ -221,6 +221,9 @@ def training_stats(run_dir, now):
     age = file_age(run_dir, lease_path) if lease else None
     held = bool(lease and not lease.get("released") and age is not None and age <= 180)
     last = metrics[-1] if metrics else None
+    last_ep = (last.get("epochs") or [{}])[-1] if last else {}
+    last_lang = (last.get("language") or {}) if last else {}
+    last_roles = (last.get("by_role") or {}) if last else {}
     return {
         "version": cont.latest_version(run_dir), "steps": len(metrics),
         "steps_last_hour": sum(r.get("t", 0) >= now - 3600 for r in steps),
@@ -230,7 +233,16 @@ def training_stats(run_dir, now):
         "last": None if last is None else {
             "step": last.get("step"), "village_win_rate": last.get("village_win_rate"),
             "mean_days": last.get("mean_days"), "speak_rate": last.get("mean_speak_rate"),
-            "kl_ref": (last.get("epochs") or [{}])[-1].get("kl_ref"), "minutes": last.get("step_seconds", 0) / 60},
+            "kl_ref": last_ep.get("kl_text", last_ep.get("kl_ref")),
+            "minutes": last.get("step_seconds", 0) / 60,
+            "disc_cols_per_day": (last.get("mean_discussion_columns_per_game", 0) / max(last.get("mean_days") or 1.0, 1e-6))
+            if last.get("mean_discussion_columns_per_game") is not None else None,
+            "s_vote": {r: last_roles[r].get("s_vote") for r in ("Villager", "Seer", "Werewolf")
+                       if r in last_roles and last_roles[r].get("s_vote") is not None},
+            "language": {k: last_lang.get(k) for k in ("overlap_rate", "silence_fraction", "interruption_rate",
+                                                       "mean_utterance_words", "speaking_gini", "distinct_2",
+                                                       "out_of_band") if k in last_lang},
+        },
     }
 
 
@@ -400,8 +412,27 @@ def format_status(s):
     if t["last"]:
         x = t["last"]
         out.append(f"  last step {x['step']}: village win {x['village_win_rate']:.2f}, {x['mean_days']:.2f} days, "
-                   f"speak rate {x['speak_rate']:.3f}, kl_ref {x['kl_ref'] if x['kl_ref'] is None else round(x['kl_ref'], 4)}, "
+                   f"speak rate {x['speak_rate']:.3f}, kl_text {x['kl_ref'] if x['kl_ref'] is None else round(x['kl_ref'], 4)}, "
                    f"{x['minutes']:.0f} min")
+        sv = x.get("s_vote") or {}
+        lang = x.get("language") or {}
+        extras = []
+        if sv:
+            extras.append("s_vote V/S/W=" + "/".join(f"{sv[r]:+.2f}" if r in sv else "-" for r in ("Villager", "Seer", "Werewolf")))
+        if x.get("disc_cols_per_day") is not None:
+            extras.append(f"disc={x['disc_cols_per_day']:.0f}c/day")
+        if lang:
+            bits = []
+            for k, lbl in (("overlap_rate", "ovl"), ("silence_fraction", "sil"), ("interruption_rate", "int"),
+                           ("mean_utterance_words", "uw"), ("speaking_gini", "gini"), ("distinct_2", "d2")):
+                if lang.get(k) is not None:
+                    bits.append(f"{lbl}={lang[k]:.2f}" if k != "mean_utterance_words" else f"{lbl}={lang[k]:.1f}")
+            if bits:
+                extras.append(" ".join(bits))
+            if lang.get("out_of_band"):
+                extras.append("OOB=" + ",".join(lang["out_of_band"]))
+        if extras:
+            out.append("  metrics: " + " | ".join(extras))
 
     out += ["", "GAMES"]
     out.append(f"  pool {g['pool']} waiting ({g['fresh']} fresh), {g['archived']} archived; "
@@ -446,6 +477,25 @@ def format_report(s):
         line += (f"; last {g['recent']}: Village {100 * g['village_win_rate']:.0f}%, "
                  f"{g['mean_days']:.1f} days, {g['mean_minutes']:.0f} min")
     out.append(line)
+    if t.get("last"):
+        x = t["last"]
+        m_bits = []
+        if x.get("kl_ref") is not None:
+            m_bits.append(f"kl={x['kl_ref']:.3f}")
+        sv = x.get("s_vote") or {}
+        if sv:
+            m_bits.append("sv=" + "/".join(f"{sv[r]:+.2f}" if r in sv else "-" for r in ("Villager", "Seer", "Werewolf")))
+        if x.get("disc_cols_per_day") is not None:
+            m_bits.append(f"{x['disc_cols_per_day']:.0f}c/d")
+        lang = x.get("language") or {}
+        for k, lbl in (("overlap_rate", "ovl"), ("silence_fraction", "sil"), ("interruption_rate", "int"),
+                       ("mean_utterance_words", "uw"), ("speaking_gini", "gini")):
+            if lang.get(k) is not None:
+                m_bits.append(f"{lbl}={lang[k]:.2f}" if k != "mean_utterance_words" else f"{lbl}={lang[k]:.1f}")
+        if lang.get("out_of_band"):
+            m_bits.append("OOB:" + ",".join(lang["out_of_band"]))
+        if m_bits:
+            out.append("Metrics: " + " ".join(m_bits))
     for c in s["chains"]:
         target = f"{c['target']}x{kind_of(c['partition'])}" if not c["gap"] else "gap"
         if not c["running"]:

@@ -35,6 +35,7 @@ import argparse
 import glob
 import json
 import os
+from dataclasses import replace as dc_replace
 import sys
 import time
 
@@ -53,7 +54,9 @@ from training.werewolf_rl.core import (  # noqa: E402
 from training.werewolf_rl.critic import (  # noqa: E402
     MultiLayerResidualCritic, RoleConditionedEMA, default_tap_layers,
 )
-from training.werewolf_rl.game import add_game_args, load_game_model, play_game, single_token_names  # noqa: E402
+from training.werewolf_rl.game import (  # noqa: E402
+    add_game_args, load_game_model, play_game, scheduled_value, single_token_names,
+)
 from training.werewolf_rl.ppo import (  # noqa: E402
     LossConfig, SamplingConfig, evaluate_game, game_losses, prepare_game, vote_advantages,
 )
@@ -211,9 +214,10 @@ def main(argv=None):
         games, results = [], []
         for i in range(args.games_per_rank):
             seed = args.seed + (step * world + rank) * args.games_per_rank + i
+            cur_prog = max(0, step - getattr(args, "critic_warmup_steps", 0))
             with torch.no_grad():
                 result = play_game(model, tokenizer, args, seed, record=True, log=lambda *a: None,
-                                   name_pool=name_pool)
+                                   name_pool=name_pool, curriculum_step=cur_prog)
             results.append(result)
             exempt = exempt_token_ids(tokenizer, result["names"])
             games.append(prepare_game(result, exempt, reward_cfg, max_agents, args.num_players,
@@ -274,6 +278,12 @@ def main(argv=None):
         # ---- 4. PPO epochs ----
         epoch_stats = []
         warmup = in_critic_warmup(args, step + 1)  # critic only, the policy stays frozen
+        step_reward_cfg = reward_cfg
+        if reward_cfg.band_early_silence_schedule:
+            prog = max(0, (step + 1) - getattr(args, "critic_warmup_steps", 0))
+            eff_cols = int(round(scheduled_value(
+                reward_cfg.band_early_silence_schedule, prog, reward_cfg.band_early_silence_cols)))
+            step_reward_cfg = dc_replace(reward_cfg, band_early_silence_cols=eff_cols)
         for epoch in range(args.ppo_epochs):
             optimizer.zero_grad(set_to_none=True)
             critic.train()
@@ -285,7 +295,7 @@ def main(argv=None):
                     else:
                         cur = evaluate_game(model, g, scfg, chunk=args.token_chunk,
                                         detach_activity_conv=loss_cfg.conv_grad_scope == "activity_only")
-                        loss, stats = game_losses(g, cur, old, ref, pg, reward_cfg, loss_cfg, norm)
+                        loss, stats = game_losses(g, cur, old, ref, pg, step_reward_cfg, loss_cfg, norm)
                     v_round, v_game = critic(old["hidden"][0].float(), g.turn_features)
                     critic_loss = (F.huber_loss(v_round, pg["targets"][:, 0], reduction="sum", delta=args.huber_delta)
                                    + F.huber_loss(v_game, pg["targets"][:, 1], reduction="sum",

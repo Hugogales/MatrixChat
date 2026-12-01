@@ -198,7 +198,8 @@ def _play_loop(args, run, model, tokenizer, name_pool, kind, label, loaded, devi
             with torch.no_grad():
                 result = play_game(model, tokenizer, args, seed, record=True,
                                    log=lambda msg="", *_: track_phase(progress, str(msg)),
-                                   name_pool=name_pool, abort_check=abort_check)
+                                   name_pool=name_pool, abort_check=abort_check,
+                                   curriculum_step=loaded)
         except GameAborted as exc:
             log(f"abandoned the current game and exiting to free the GPU: {exc}")
             return 0

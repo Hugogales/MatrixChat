@@ -68,6 +68,7 @@ DEFAULTS = {
     "test_only": False,
     "cpus_per_gpu": 4,
     "mem_per_gpu_gb": 48,
+    "exclude_nodes": [],
 }
 WAITING = ("Resources", "Priority", "None")
 # Work per GPU, relative to a V100: orders extra holes on different partitions (each gap
@@ -111,8 +112,10 @@ def sbatch_opts(spec, partition, gpus):
     """Resource options for a ``gpus``-GPU job (per-GPU CPUs and memory from ``spec``)."""
     # --time-min: if an older job's reservation keeps the whole node free for later, Slurm may start
     # this job now with its time limit cut down to time_min, instead of leaving the GPUs empty.
+    excl = spec.get("exclude_nodes") or []
     return [f"--partition={partition}", f"--gres=gpu:{gpus}", f"--cpus-per-task={gpus * spec['cpus_per_gpu']}",
             f"--mem={gpus * spec['mem_per_gpu_gb']}G",
+            *([f"--exclude={','.join(excl)}"] if excl else []),
             *([f"--time-min={spec['time_min']}"] if spec.get("time_min") else []),
             *shlex.split(spec.get("extra_sbatch", ""))]
 
@@ -131,7 +134,7 @@ def gap_roles(spec):
 def complete_spec(spec):
     full = dict(DEFAULTS)
     full.update({k: v for k, v in spec.items() if v is not None})
-    for key in ("gap_partitions", "extra_partitions"):
+    for key in ("gap_partitions", "extra_partitions", "exclude_nodes"):
         if isinstance(full[key], str):
             full[key] = [p for p in full[key].split(",") if p]
     return full
@@ -202,6 +205,21 @@ class Slurm:
                          "node": node, "reason": reason, "dependency": "" if dep == "(null)" else dep,
                          "elapsed": cont.parse_slurm_duration(elapsed), "time_left": cont.parse_slurm_duration(left)})
         return jobs
+
+    def external_jobs(self, prefix):
+        """Our own live jobs outside ``prefix`` (e.g. standalone or ``--begin`` scheduled evals)."""
+        out = cont._run(["squeue", "-h", "-u", self.user, "-o", "%i|%j|%T|%r|%S"])
+        ext = []
+        for line in out.splitlines():
+            parts = line.split("|")
+            if len(parts) < 5 or parts[1].startswith(prefix) or parts[2] not in LIVE:
+                continue
+            jid, name, state, reason, start = parts[:5]
+            start_epoch = None
+            if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", start):
+                start_epoch = time.mktime(time.strptime(start, "%Y-%m-%dT%H:%M:%S"))
+            ext.append({"id": jid, "name": name, "state": state, "reason": reason, "start_epoch": start_epoch})
+        return ext
 
     def waiting_requests(self, partition, limit=25):
         """Other users' jobs on ``partition`` waiting for resources, with their per-node needs
@@ -446,10 +464,13 @@ def holes(spec, nodes, limit, short=None, backoff=None, now=0.0, own=None, parts
     back, counted as free. Sizes are capped at ``limit``; sizes in backoff are skipped.
     """
     short, backoff, own = short or {}, backoff or {}, own or {}
+    excluded = set(spec.get("exclude_nodes") or [])
     order = parts or spec["gap_partitions"]
     cands = []
     for part in order:
         for node, free in nodes.get(part, {}).items():
+            if node in excluded:
+                continue
             free = dict(free)
             if node in own:
                 g, c, m = own[node]
@@ -478,6 +499,11 @@ def plan(spec, roles, nodes, state, now, stopped=(), requests=None):
         js = roles.get(c["role"], [])
         need = 1 + spec["depth"] - len(js)
         if need > 0:
+            if spec["depth"] <= 0:
+                # No-queue mode: only submit the main job when an explicit free hole fits it now.
+                cands = holes(spec, nodes, c["gpus"], parts=[c["partition"]])
+                if not any(n >= c["gpus"] for _, _, n in cands):
+                    continue
             queue.append((c["role"], js[-1]["id"] if js else None, need))
 
     gaps = gap_roles(spec)
@@ -539,12 +565,32 @@ def plan(spec, roles, nodes, state, now, stopped=(), requests=None):
                     backoff[f"{j['partition']}:{j['gpus']}"] = now + spec["backoff_minutes"] * 60
                     end(g, f"job {j['id']} waited {int((now - since) / 60)} min for {j['gpus']} GPUs")
         rj = running_gap.get(g)
-        if rj and g not in [r for r, _ in cancel]:
+        if rj and g not in [r for r, _ in cancel] and (rj.get("time_left") is None or rj["time_left"] >= 20 * 60):
             own = {rj["node"]: (rj["gpus"], rj["gpus"] * spec["cpus_per_gpu"],
                                 rj["gpus"] * spec["mem_per_gpu_gb"] * 1024)}
-            best = holes(spec, nodes, total_short, short, backoff, now, own=own)
-            if best and best[0][2] >= rj["gpus"] + spec["upgrade_by"]:
-                end(g, f"a {best[0][2]}-GPU hole opened ({best[0][1]}); job {rj['id']} has {rj['gpus']}")
+            extra_mode = (total_short <= 0 and bool(spec.get("extra_partitions")))
+            if extra_mode:
+                # Only upgrade extra GPUs onto partitions with no foreign waiting request.
+                wanted_parts = set()
+                for req in (requests or ()):
+                    if request_fits(req, _free_nodes(nodes, req["partitions"])):
+                        wanted_parts.update(req["partitions"])
+                best = holes(spec, nodes, spec["gap_max_gpus"], short, backoff, now,
+                             own=own, parts=spec["extra_partitions"])
+                best = [c for c in best if c[0] not in wanted_parts]
+                best.sort(key=lambda c: -c[2] * GPU_SPEED.get(c[0], 1.0))
+                if best:
+                    b_part, b_node, b_n = best[0]
+                    cur_work = rj["gpus"] * GPU_SPEED.get(rj["partition"], 1.0)
+                    new_work = b_n * GPU_SPEED.get(b_part, 1.0)
+                    same_part_bigger = (b_part == rj["partition"] and b_n >= rj["gpus"] + spec["upgrade_by"])
+                    faster_part_bigger = (b_part != rj["partition"] and new_work >= cur_work + spec["upgrade_by"])
+                    if same_part_bigger or faster_part_bigger:
+                        end(g, f"a {b_n}-GPU hole opened ({b_node} on {b_part}); job {rj['id']} has {rj['gpus']} on {rj['partition']}")
+            else:
+                best = holes(spec, nodes, total_short, short, backoff, now, own=own)
+                if best and best[0][2] >= rj["gpus"] + spec["upgrade_by"]:
+                    end(g, f"a {best[0][2]}-GPU hole opened ({best[0][1]}); job {rj['id']} has {rj['gpus']}")
     for jid in list(pending_since):
         if jid not in seen:
             del pending_since[jid]
@@ -566,7 +612,9 @@ def plan(spec, roles, nodes, state, now, stopped=(), requests=None):
 # One tick
 # ----------------------------------------------------------------------------
 def job_env(spec, role, prev_job=None):
-    env = dict(os.environ)
+    # Strip Slurm/CUDA vars inherited when keeper tick runs inside a running job (auto-grow).
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("SLURM_") and k != "CUDA_VISIBLE_DEVICES"}
     env.update({k: str(v) for k, v in spec.get("env", {}).items()})
     env.update({"REPO": spec["repo"], "RUN_NAME": spec["run_name"], "RUN_DIR": spec["run_dir"],
                 "CHAIN_SCRIPT": spec["sbatch"], "CHAIN_ROLE": role})
@@ -669,9 +717,42 @@ def tick(run_dir, slurm=None, now=None, dry_run=False, log=print, wait=True):
             # job of another user could use (it gives them back as soon as one could: yield_reason).
             parts, mode, limit = spec["extra_partitions"], "extra", spec["gap_max_gpus"]
         running = sum(1 for js in roles.values() for j in js if j["state"] == "RUNNING")
+        ext_jobs = slurm.external_jobs(prefix) if hasattr(slurm, "external_jobs") else []
+        ext_running = [j for j in ext_jobs if j["state"] == "RUNNING"]
+        ext_ready = [j for j in ext_jobs if j["state"] == "PENDING"
+                     and j["reason"] != "BeginTime" and not j["reason"].startswith("Dependency")]
+        # If one of our own external jobs (e.g. a scheduled eval whose BeginTime arrived) is
+        # waiting on QOSMaxJobsPerUserLimit, yield the lowest-work running extra gap job so it starts.
+        if ext_ready and spec["job_cap"] > 0 and running + len(ext_running) + len(ext_ready) > spec["job_cap"]:
+            extra_running = []
+            for g in gap_roles(spec):
+                rj = next((j for j in roles.get(g, []) if j["state"] == "RUNNING"), None)
+                if rj and beyond_target(spec, roles, rj):
+                    extra_running.append((rj["gpus"] * GPU_SPEED.get(rj["partition"], 1.0), g, rj))
+            extra_running.sort(key=lambda x: x[0])
+            need_free = running + len(ext_running) + len(ext_ready) - spec["job_cap"]
+            for _, g, rj in extra_running[:need_free]:
+                act(f"end {g}: yielding extra job {rj['id']} ({rj['gpus']} {rj['partition']}) "
+                    f"so our waiting job {ext_ready[0]['id']} ({ext_ready[0]['name']}) can start")
+                if not dry_run:
+                    slurm.cancel_name(job_name(spec, g))
+                roles[g] = []
+                running -= 1
+        running += len(ext_running) + len(ext_ready)
+        ext_begins = sorted(j["start_epoch"] for j in ext_jobs
+                            if j["state"] == "PENDING" and j["reason"] == "BeginTime" and j.get("start_epoch"))
         for g in fill:
             if limit <= 0 or running >= spec["job_cap"] > 0:
                 break
+            cap_minutes = None
+            if ext_begins and spec["job_cap"] > 0 and running + len(ext_begins) >= spec["job_cap"]:
+                # Leave a 10-minute buffer so a scheduled --begin job gets its slot right on time.
+                avail_min = int((ext_begins[0] - now - 10 * 60) // 60)
+                if avail_min < 20:
+                    act(f"{g}: holding slot open for scheduled job starting at "
+                        f"{time.strftime('%F %T', time.localtime(ext_begins[0]))}")
+                    continue
+                cap_minutes = min(avail_min, 24 * 60)
             tried = 0
             cands = holes(spec, nodes, limit, short, state.get("backoff"), now, parts=parts)
             # GPUs beyond our minimum (a partition whose chains hold their target) are never taken
@@ -692,7 +773,8 @@ def tick(run_dir, slurm=None, now=None, dry_run=False, log=print, wait=True):
                 if tried >= 3:
                     break
                 tried += 1
-                argv = [*sbatch_opts(spec, part, n), "--nodes=1", "--time=1-00:00:00",
+                time_arg = [f"--time={cap_minutes}"] if cap_minutes is not None else ["--time=1-00:00:00"]
+                argv = [*sbatch_opts(spec, part, n), "--nodes=1", *time_arg,
                         f"--job-name={job_name(spec, g)}"]
                 # sbatch --test-only simulates the whole backlog (including jobs the per-user limit
                 # holds back) and predicts days for jobs that start in seconds, so by default just
@@ -703,14 +785,17 @@ def tick(run_dir, slurm=None, now=None, dry_run=False, log=print, wait=True):
                         f"{'' if start is None else ' (predicted ' + time.strftime('%F %T', time.localtime(start)) + ')'}")
                     continue
                 ntrain = 0 if mode == "extra" else gap_trainers(spec, roles, part, n)
-                act(f"{g}: start a {n}-GPU job on {part} (hole on {node}, {ntrain} train, {n - ntrain} play); "
+                cap_note = f", capped at {cap_minutes}m for scheduled job" if cap_minutes is not None else ""
+                act(f"{g}: start a {n}-GPU job on {part} (hole on {node}, {ntrain} train, {n - ntrain} play{cap_note}); "
                     + (f"chains lack {limit} GPUs" if mode != "extra" else
                        "extra GPUs, given back when another user needs them"))
                 if not dry_run:
                     env = job_env(spec, g)
                     env["JOB_TRAIN_GPUS"] = str(ntrain)
-                    jid = slurm.submit([*sbatch_opts(spec, part, n), f"--job-name={job_name(spec, g)}",
-                                        "--export=ALL", spec["sbatch"]], env)
+                    submit_argv = [*sbatch_opts(spec, part, n), f"--job-name={job_name(spec, g)}",
+                                   *([f"--time={cap_minutes}"] if cap_minutes is not None else []),
+                                   "--export=ALL", spec["sbatch"]]
+                    jid = slurm.submit(submit_argv, env)
                     state.setdefault("gap_train", {})[g] = ntrain
                     act(f"{g}: submitted job {jid}")
                 nodes.get(part, {}).get(node, {}).update(gpus=0)

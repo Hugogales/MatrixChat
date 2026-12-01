@@ -74,11 +74,19 @@ chain_start() {
   _chain_top_up
   # Every job that starts got GPUs: say which, where and whether they work.
   _chain_gpu_alert "${ran:-0}" "$hold"
+  local _watch_pid=""
   if _chain_is_gap; then
     _chain_yield_watch &
+    _watch_pid=$!
+  else
+    _chain_grow_watch </dev/null >/dev/null 2>&1 &
+    _watch_pid=$!
   fi
+  [ -n "$_watch_pid" ] && trap 'kill "$_watch_pid" 2>/dev/null || true' EXIT
   _chain_main "$hold"
-  exit $?
+  local _rc=$?
+  [ -n "$_watch_pid" ] && kill "$_watch_pid" 2>/dev/null || true
+  exit "$_rc"
 }
 
 # Main chains keep their GPUs until the time limit whatever happens (HOLD_ON_FAILURE=0
@@ -152,9 +160,13 @@ chain_opts() {
        "--mem=$(( n * ${MEM_PER_GPU_GB:-48} ))G ${CHAIN_TIME_MIN:+--time-min=$CHAIN_TIME_MIN} ${CHAIN_EXTRA_OPTS:-}"
 }
 
-# Keep CHAIN_DEPTH (gap chains: 1) follow-up jobs queued behind this one.
+# Keep CHAIN_DEPTH (gap chains: 1, unless CHAIN_DEPTH=0) follow-up jobs queued behind this one.
 _chain_top_up() {
-  local depth="${CHAIN_DEPTH:-1}" queued="" ok=0 attempt tail count out opts
+  local depth="${CHAIN_DEPTH:-0}" queued="" ok=0 attempt tail count out opts
+  if [ "${depth:-0}" -le 0 ]; then
+    echo "[chain:$CHAIN_ROLE] follow-up queueing disabled (depth $depth)"
+    return 0
+  fi
   [ "${CHAIN_ROLE#gap}" != "$CHAIN_ROLE" ] && depth=1
   for attempt in 1 2 3 4 5; do
     if queued="$(squeue -h -u "$USER" -n "$SLURM_JOB_NAME" -t PD -o '%i' 2>/dev/null)"; then
@@ -315,6 +327,15 @@ _chain_yield_watch() {
       scancel -u "$USER" --name="$SLURM_JOB_NAME" || true
       return 0
     fi
+  done
+}
+
+# Main chain job: every GROW_POLL (120) s run keeper tick so freed GPUs are claimed into explicit
+# holes (auto-grow) and gap jobs upgrade when bigger holes open, without cron or queued follow-ups.
+_chain_grow_watch() {
+  while sleep "${GROW_POLL:-120}"; do
+    [ -f "$RUN_DIR/STOP" ] && return 0
+    "${CHAIN_PY3:-python}" -m training.werewolf_rl.keeper tick --run_dir "$RUN_DIR" >/dev/null 2>&1 || true
   done
 }
 

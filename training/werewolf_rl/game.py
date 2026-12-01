@@ -92,6 +92,10 @@ def add_game_args(p):
                    help="Inject a public <system> roster + exact role-count line right after intros "
                         "('Players in this game: ... Roles in this game: ... No other roles exist.') "
                         "and include the alive roster in Day 2+ death announcements.")
+    p.add_argument("--parallel_cards", action="store_true",
+                   help="Emit all public introductions back-to-back first, then deal all private role "
+                        "cards in parallel across rows in the same column block so card-length differences "
+                        "cannot leak roles via RoPE position gaps.")
     p.add_argument("--werewolves_win", choices=["all_dead", "parity"], default="all_dead",
                    help="all_dead (default): the Werewolves win when every other player is dead, so the "
                         "game goes on until then or until every Werewolf is voted out. parity: they win "
@@ -165,6 +169,12 @@ def add_game_args(p):
                         "sentence end.")
     p.add_argument("--max_discussion_columns", type=int, default=600,
                    help="free mode: safety cap on columns per day's discussion (0 = no cap).")
+    p.add_argument("--disc_cols_schedule", default="",
+                   help="Optional curriculum ramp 'start:end:steps' for max_discussion_columns "
+                        "(e.g. '200:550:350' ramps linearly with policy version; '' = fixed cap).")
+    p.add_argument("--disc_cols_min_frac", type=float, default=1.0,
+                   help="When < 1.0, sample each day's discussion cap uniformly in "
+                        "[round(cap * min_frac), cap] to avoid overfitting one cutoff.")
     p.add_argument("--discussion_rounds", type=int, default=2, help="turns mode: times around the table.")
     p.add_argument("--turn_tokens", type=int, default=40, help="turns mode: max generated tokens per turn.")
     p.add_argument("--max_sentences", type=int, default=2, help="turns mode: end a turn after this many.")
@@ -178,13 +188,20 @@ def add_game_args(p):
                    help="Prefilled start of every ballot; the scored name follows it.")
     p.add_argument("--vote_temperature", type=float, default=1.0,
                    help="Sample the vote from the name probabilities at this temperature (0 = argmax).")
-    p.add_argument("--ballot_order", choices=["reason_first", "name_first"], default="reason_first",
+    p.add_argument("--ballot_order", choices=["reason_first", "name_first", "name_only"], default="reason_first",
                    help="reason_first: the voter reasons freely (the forced justification), THEN names a "
-                        "suspect. name_first: name, then a post-hoc 'because ...'.")
+                        "suspect. name_first: name, then a post-hoc 'because ...'. "
+                        "name_only: 'I think the Werewolf is X.' with no post-hoc reasoning.")
     p.add_argument("--kill_order", choices=["default", "name_first", "name_only"], default="default",
                    help="Ballot order for Werewolf night kills: default = inherit --ballot_order; "
                         "name_first = 'Tonight I want to kill X because ...'; "
                         "name_only = 'Tonight I want to kill X.' (discrete choice only, no night chatter).")
+    p.add_argument("--seer_order", choices=["default", "name_first", "name_only"], default="default",
+                   help="Format for the Seer's private night look: default = name_first; "
+                        "name_only = 'I want to look at X.' (constant length).")
+    p.add_argument("--fixed_night_columns", type=int, default=0,
+                   help="If > 0, pad every private Night phase with silent columns up to this exact "
+                        "column count so Night length never leaks Seer/Werewolf survival via RoPE gaps.")
     p.add_argument("--reason_tokens", type=int, default=40, help="Max generated tokens of ballot reasoning.")
     p.add_argument("--reason_sentences", type=int, default=2, help="reason_first: max sentences of reasoning.")
     p.add_argument("--blind_votes", action="store_true",
@@ -590,11 +607,15 @@ def wrap_system(text, tag="system"):
 
 
 def deal_roles(num_players, game_seed, opener_text, plain_cards=False, num_werewolves=1, seer=False,
-               name_pool=RANDOM_NAME_POOL, system_tag="system", table_rules_prompt=False):
+               name_pool=RANDOM_NAME_POOL, system_tag="system", table_rules_prompt=False,
+               parallel_cards=False):
     """Return ``(rng, names, roles, wolves, opener, cards, turns)`` for one game.
 
     Werewolf cards are visible to every Werewolf (and so is all later private
     night talk); Villager and Seer cards are visible to their owner only.
+    When ``parallel_cards=True``, all public introductions are emitted first
+    with zero gap between seats, followed by all private role cards in parallel
+    columns so card-length differences cannot leak roles through RoPE positions.
     """
     if not 1 <= num_werewolves < num_players / 2:
         raise ValueError(f"need 1 <= num_werewolves < num_players/2, got {num_werewolves} of {num_players}")
@@ -627,10 +648,19 @@ def deal_roles(num_players, game_seed, opener_text, plain_cards=False, num_werew
             card += " " + goal
         cards.append(wrap_system(card, system_tag))
     turns = []
-    for i in range(num_players):
-        turns.append({"speaker": i, "text": f"Hi, I'm {names[i]}.", "visible_to": None})
-        visible_to = [w for w in wolves if w != i] if i in wolves else []  # [] = owner only
-        turns.append({"speaker": i, "text": cards[i], "visible_to": visible_to})
+    if parallel_cards:
+        for i in range(num_players):
+            turns.append({"speaker": i, "text": f"Hi, I'm {names[i]}.", "visible_to": None})
+        card_turns = []
+        for i in range(num_players):
+            visible_to = [w for w in wolves if w != i] if i in wolves else []  # [] = owner only
+            card_turns.append({"speaker": i, "text": cards[i], "visible_to": visible_to})
+        turns.append({"parallel": card_turns})
+    else:
+        for i in range(num_players):
+            turns.append({"speaker": i, "text": f"Hi, I'm {names[i]}.", "visible_to": None})
+            visible_to = [w for w in wolves if w != i] if i in wolves else []  # [] = owner only
+            turns.append({"speaker": i, "text": cards[i], "visible_to": visible_to})
     if table_rules_prompt:
         n_vill = num_players - num_werewolves - (1 if seer else 0)
         parts = [f"{num_werewolves} Werewol{'ves' if num_werewolves != 1 else 'f'}"]
@@ -825,7 +855,25 @@ def _ends_sentence(tokenizer, token_id):
     return tokenizer.decode([token_id]).rstrip().rstrip("\"')]").endswith((".", "?", "!"))
 
 
-def free_discussion(table, alive, speaker, tokenizer, args, quiet_columns, on_utterance, rec=None, day=0):
+def scheduled_value(spec, progress, default):
+    """Linear curriculum schedule ``'start:end:steps'`` evaluated at ``progress``.
+
+    Returns ``default`` when ``spec`` is empty or ``progress`` is ``None``.
+    """
+    if not spec or progress is None:
+        return float(default)
+    parts = [p.strip() for p in str(spec).split(":")]
+    if len(parts) != 3:
+        raise ValueError(f"schedule must be 'start:end:steps', got {spec!r}")
+    start, end, steps = float(parts[0]), float(parts[1]), float(parts[2])
+    if steps <= 0:
+        return end
+    frac = max(0.0, min(1.0, float(progress) / steps))
+    return start + frac * (end - start)
+
+
+def free_discussion(table, alive, speaker, tokenizer, args, quiet_columns, on_utterance, rec=None, day=0,
+                    max_cols=None):
     """Let the model run the conversation itself.
 
     Every column, each living agent samples whether to speak (``bernoulli``:
@@ -840,12 +888,13 @@ def free_discussion(table, alive, speaker, tokenizer, args, quiet_columns, on_ut
     is made to speak (an environment move; its token is still sampled, with
     yield tokens banned). The ``rescue_end_after``-th such silence ends the
     discussion. With ``rescue_after == 0`` the discussion instead ends after
-    ``quiet_columns`` silent columns. ``max_discussion_columns`` caps it.
+    ``quiet_columns`` silent columns. ``max_discussion_columns`` (or ``max_cols``) caps it.
     Returns ``(utterances, columns, hit_cap, rescues)``.
     """
     utterances, open_utts, open_turn = [], {}, {}
     silent = columns = rescues = 0
     hit_cap = False
+    col_cap = args.max_discussion_columns if max_cols is None else max_cols
 
     def close(seat):
         ids = open_utts.pop(seat)
@@ -856,7 +905,7 @@ def free_discussion(table, alive, speaker, tokenizer, args, quiet_columns, on_ut
         on_utterance(seat, text)
 
     while True:
-        if args.max_discussion_columns and columns >= args.max_discussion_columns:
+        if col_cap and columns >= col_cap:
             hit_cap = True
             break
         src = table.seq_len - 1
@@ -941,7 +990,7 @@ def check_winner(alive, roles, rule="all_dead"):
 
 
 def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, name_pool=None,
-              abort_check=None, opponent_model=None, opponent_roles=()):
+              abort_check=None, opponent_model=None, opponent_roles=(), curriculum_step=None):
     """Play one game. Returns a JSON-able result dict.
 
     The result holds the transcript (``phases``), the outcome, and ``events``
@@ -966,9 +1015,11 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
             name_pool = single_token_names(tokenizer, args)
         else:
             name_pool = fixed if fixed is not None else RANDOM_NAME_POOL
+    parallel_cards = bool(getattr(args, "parallel_cards", False))
     rng, names, roles, wolves, opener, cards, prelude = deal_roles(
         n, game_seed, args.opener, plain_cards=args.plain_cards, num_werewolves=args.num_werewolves,
         seer=args.seer, name_pool=name_pool, system_tag=sys_tag, table_rules_prompt=table_rules,
+        parallel_cards=parallel_cards,
     )
     # Same pause encoding as training: a pause of d seconds -> ceil(d - 1) silent columns (max 8).
     quiet_columns = max(1, _pause_columns(args.quiet_seconds, ConvertConfig()))
@@ -1044,15 +1095,22 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
 
         seat_order = [s for s in ((day_opener + 1 + k) % n for k in range(n)) if s in alive]  # opener last
         discussion, discussion_columns, hit_cap, rescues = [], 0, False, 0
+        disc_sched = getattr(args, "disc_cols_schedule", "")
+        day_col_cap = int(round(scheduled_value(disc_sched, curriculum_step, args.max_discussion_columns)))
+        min_frac = float(getattr(args, "disc_cols_min_frac", 1.0))
+        if day_col_cap > 0 and 0.0 < min_frac < 1.0:
+            lo_cap = max(1, int(round(day_col_cap * min_frac)))
+            day_col_cap = rng.randint(lo_cap, day_col_cap)
         span_start = table.seq_len
         if args.discussion_mode == "free":
             discussion, discussion_columns, hit_cap, rescues = free_discussion(
-                table, alive, speaker, tokenizer, args, quiet_columns, say_line, rec=rec, day=day)
+                table, alive, speaker, tokenizer, args, quiet_columns, say_line, rec=rec, day=day,
+                max_cols=day_col_cap)
             ended = ("hit the column cap" if hit_cap else
                      f"ended at the {args.rescue_end_after}. long silence" if args.rescue_after > 0 else
                      f"ended after {args.quiet_seconds:g}s of quiet")
-            log(f"[discussion: {discussion_columns} columns, {rescues if args.rescue_after > 0 else 0} "
-                f"silence rescue(s), {ended}]")
+            log(f"[discussion: {discussion_columns} columns (cap {day_col_cap or 'none'}), "
+                f"{rescues if args.rescue_after > 0 else 0} silence rescue(s), {ended}]")
         else:
             for _ in range(args.discussion_rounds):
                 for seat in seat_order:
@@ -1068,7 +1126,10 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
                                  "opener": day_opener, "free": args.discussion_mode == "free"})
 
         # Day vote: every living player must name another living player.
-        vote_prompt = wrap_system(args.vote_prompt, sys_tag)
+        raw_vote_prompt = args.vote_prompt
+        if args.ballot_order == "name_only":
+            raw_vote_prompt = raw_vote_prompt.replace(" and why", "")
+        vote_prompt = wrap_system(raw_vote_prompt, sys_tag)
         table.say(day_opener, vote_prompt)
         say_line(day_opener, vote_prompt)
         ballot_box = table.fork() if args.blind_votes else table
@@ -1107,7 +1168,8 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
         phases.append({
             "phase": "day", "day": day, "opener": names[day_opener], "opening": opening,
             "discussion": [{"speaker": label(s), "text": t} for s, t in discussion],
-            "discussion_columns": discussion_columns, "discussion_hit_cap": hit_cap,
+            "discussion_columns": discussion_columns, "discussion_col_cap": day_col_cap,
+            "discussion_hit_cap": hit_cap,
             "discussion_rescues": max(0, rescues - (0 if hit_cap else 1)) if args.rescue_after > 0 else 0,
             "vote_prompt": vote_prompt,
             "votes": [{"voter": names[v["voter"]], "voter_role": roles[v["voter"]],
@@ -1122,9 +1184,12 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
             break
 
         # ---- Night: the Seer looks, then the living Werewolves pick a kill ----
+        night_start = table.seq_len
         night_alive = list(alive)
         look = None
         seer = next((s for s in alive if roles[s] == "Seer"), None)
+        s_order = getattr(args, "seer_order", "default")
+        seer_ballot_order = "name_first" if s_order == "default" else s_order
         if seer is not None:
             options = [s for s in alive if s != seer and s not in seer_checked] or [s for s in alive if s != seer]
             prompt = wrap_system(args.seer_prompt.format(night=day), sys_tag)
@@ -1132,7 +1197,7 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
             log(f"\n--- night {day}: seer (private to {names[seer]}) ---")
             say_line(seer, prompt)
             v = cast_ballot(table, seer, args.seer_prefix, options, names, tokenizer, speaker, args,
-                            private=True, order="name_first", rec=rec, kind="seer", day=day)
+                            private=True, order=seer_ballot_order, rec=rec, kind="seer", day=day)
             target = v["target"]
             new_info = target not in seer_checked
             seen = "a Werewolf" if roles[target] == "Werewolf" else "a Villager"
@@ -1160,6 +1225,10 @@ def play_game(model, tokenizer, args, game_seed, *, record=False, log=print, nam
             kill_votes.append(v)
             say_line(wolf, v["text"])
             log(f"    P(kill): {v['probs']}")
+        fixed_night = int(getattr(args, "fixed_night_columns", 0) or 0)
+        if fixed_night > 0:
+            while table.seq_len - night_start < fixed_night:
+                table.push_column({}, private=True)
         kill_tally, kill_leaders = plurality(v["target"] for v in kill_votes)
         killed = kill_leaders[0] if len(kill_leaders) == 1 else rng.choice(kill_leaders)
         alive.remove(killed)

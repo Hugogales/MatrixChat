@@ -659,5 +659,100 @@ def test_stand_in_gap_job_trains_until_the_chain_starts(tmp_path):
     assert any(r == "gap1" and "stand-in trainers are not needed" in why for r, why in cancel)
     assert "gap1" in fill and state["gap_train"] == {}
     state = {"gap_train": {"gap1": 0}}
-    _, cancel, _ = kp.plan(spec, kp.by_role(spec, chain + [gap]), {"dgxh100": {"h1": free(2)}}, state, 0.0)
-    assert cancel == []                        # a players-only gap job is kept as extra GPUs
+    _, cancel, _ = kp.plan(spec, kp.by_role(spec, chain + [gap]), {"dgxh100": {"h1": free(1)}}, state, 0.0)
+    assert cancel == []                        # a players-only gap job is kept when no upgrade hole fits
+
+
+def test_extra_gap_auto_grows_when_bigger_hole_opens_and_strips_slurm_env(tmp_path, monkeypatch):
+    """When chains hold their targets, a running extra gap job upgrades when >= upgrade_by more GPUs
+    open up (and never when another user is waiting on that partition); job_env strips SLURM_*."""
+    spec = two_h100_trainers(tmp_path)
+    chain = [job(100, "h100", "RUNNING", "dgxh100", 2, node="h2", reason="None")] + [
+        job(100 + k, "h100", part="dgxh100", gpus=2, reason="Dependency", dep=f"afterany:{99 + k}")
+        for k in range(1, 4)]
+    gap = job(1001, "gap1", "RUNNING", "dgxh100", 2, node="h1", reason="None")
+    roles = kp.by_role(spec, chain + [gap])
+    # 2 more GPUs free on h1 -> 4-GPU hole (upgrade_by=2): upgrades gap1!
+    _, cancel, fill = kp.plan(spec, roles, {"dgxh100": {"h1": free(2)}}, {"gap_train": {"gap1": 0}}, 0.0)
+    assert any(r == "gap1" and "4-GPU hole" in why for r, why in cancel)
+    assert "gap1" in fill
+    # If another user is waiting for 1 GPU on dgxh100, do NOT upgrade onto dgxh100
+    want = {"job": "999", "nodes": 1, "gpus": 1, "cpus": 4, "mem_mb": 48 * 1024,
+            "partitions": ["dgxh100"], "req_nodes": set(), "exc_nodes": set()}
+    _, cancel2, _ = kp.plan(spec, roles, {"dgxh100": {"h1": free(2)}}, {"gap_train": {"gap1": 0}},
+                            0.0, requests=[want])
+    assert not any("4-GPU hole" in why for _, why in cancel2)
+    # job_env strips SLURM_* and CUDA_VISIBLE_DEVICES inherited from a compute-node auto-grow tick
+    monkeypatch.setenv("SLURM_JOB_ID", "12345")
+    monkeypatch.setenv("SLURM_NODELIST", "dh-dgxh100-1")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    env = kp.job_env(spec, "gap2")
+    assert not any(k.startswith("SLURM_") for k in env)
+    assert "CUDA_VISIBLE_DEVICES" not in env
+
+
+def test_exclude_nodes_and_begin_time_caps_last_gap_slot(tmp_path):
+    """exclude_nodes skips flaky nodes; a scheduled BeginTime eval caps the last gap slot's --time."""
+    spec = two_h100_trainers(tmp_path)
+    spec["exclude_nodes"] = ["dh-dgx1-1"]
+    run = spec["run_dir"]
+    kp.write_launch(run, spec)
+
+    chain = [job(100, "h100", "RUNNING", "dgxh100", 2, node="h1", reason="None")] + [
+        job(100 + k, "h100", part="dgxh100", gpus=2, reason="Dependency", dep=f"afterany:{99 + k}")
+        for k in range(1, 4)]
+    gap1 = job(1010, "gap1", "RUNNING", "dgxh100", 6, node="h1", reason="None")
+    gap2 = job(1011, "gap2", "RUNNING", "dgxh100", 4, node="h2", reason="None")
+    nodes = {"dgxh100": {}, "dgx": {"dh-dgx1-1": free(8), "dh-dgx1-2": free(7)}}
+
+    class SchedSlurm(FakeSlurm):
+        def __init__(self, *a, ext=(), **kw):
+            super().__init__(*a, **kw)
+            self._ext = list(ext)
+
+        def external_jobs(self, prefix):
+            return list(self._ext)
+
+    # Scheduled eval 5h away -> slot 4/4 fills dh-dgx1-2 (skipping excluded dh-dgx1-1) capped at 290m
+    s1 = SchedSlurm(chain + [gap1, gap2], nodes, ext=[
+        {"id": "2000", "name": "ww-xplay-run5-sft", "state": "PENDING", "reason": "BeginTime", "start_epoch": 5 * 3600}
+    ])
+    kp.tick(run, slurm=s1, now=0.0, log=lambda *_: None, wait=False)
+    (argv, _), = [(a, e) for a, e in s1.submitted if "--job-name=wwc-run1-gap3" in a]
+    assert "--gres=gpu:7" in argv and "--exclude=dh-dgx1-1" in argv and "--time=290" in argv
+
+    # Scheduled eval 25m away (15m headroom < 20m min) -> holds slot 4/4 open instead of blocking eval
+    s2 = SchedSlurm(chain + [gap1, gap2], nodes, ext=[
+        {"id": "2000", "name": "ww-xplay-run5-sft", "state": "PENDING", "reason": "BeginTime", "start_epoch": 25 * 60}
+    ])
+    kp.tick(run, slurm=s2, now=0.0, log=lambda *_: None, wait=False)
+    assert not any("--job-name=wwc-run1-gap3" in a for a, _ in s2.submitted)
+
+    # Once the scheduled eval is ready (QOSMaxJobsPerUserLimit) and all 4 slots are full,
+    # yield the lowest-work extra gap job (dgx V100 before dgxh100 H100) and don't refill it.
+    gap3 = job(1012, "gap3", "RUNNING", "dgx", 8, node="dh-dgx1-2", reason="None")
+    s3 = SchedSlurm(chain + [gap1, gap2, gap3], nodes, ext=[
+        {"id": "2000", "name": "ww-xplay-run5-sft", "state": "PENDING", "reason": "QOSMaxJobsPerUserLimit", "start_epoch": None}
+    ])
+    kp.tick(run, slurm=s3, now=0.0, log=lambda *_: None, wait=False)
+    assert "wwc-run1-gap3" in s3.cancelled
+    assert not any("--job-name=wwc-run1-gap3" in a for a, _ in s3.submitted)
+
+
+def test_depth_zero_never_queues_followups_and_requires_explicit_hole(tmp_path):
+    """With depth=0, keeper never queues follow-up jobs and only launches a chain into an explicit hole."""
+    spec = two_h100_trainers(tmp_path)
+    spec["depth"] = 0
+    # No free hole on dgxh100 -> do NOT queue h100
+    q, _, _ = kp.plan(spec, {}, {"dgxh100": {"h1": free(1)}, "dgx": {}}, {}, 0.0)
+    assert q == []
+    # Explicit 2-GPU hole on dgxh100 -> launch 1 job (no follow-ups)
+    q, _, _ = kp.plan(spec, {}, {"dgxh100": {"h1": free(2)}, "dgx": {}}, {}, 0.0)
+    assert q == [("h100", None, 1)]
+    # Once running -> queue stays empty (0 follow-ups)
+    running_h100 = [job(100, "h100", "RUNNING", "dgxh100", 2, node="h1", reason="None")]
+    q, _, _ = kp.plan(spec, kp.by_role(spec, running_h100), {"dgxh100": {"h1": free(6)}, "dgx": {}}, {}, 0.0)
+    assert q == []
+
+
+

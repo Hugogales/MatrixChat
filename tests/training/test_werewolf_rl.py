@@ -891,3 +891,173 @@ def test_invalid_vocab_unlikelihood_targets_and_gradient(tiny_policy):
     assert rows.grad[0, 1].item() < 0  # non-invalid token pushed up relative to invalid ones
 
 
+def test_parallel_cards_and_fixed_night_eliminate_rope_sidechannel(tiny_policy):
+    from model.masks import build_matrix_causal_mask
+    from scripts.eval.evaluate_checkpoint_suite import _build_multiturn_inputs
+
+    model = tiny_policy
+    tok = WordTokenizer(1024)
+    fixed = "Alice,Brian,Clara,David,Emily,Frank,Hannah"
+    pool = fixed.split(",")
+    opener = "Okay, so who do we think the werewolf is?"
+
+    # Across two completely different role deals, every public column index must be identical!
+    public_cols_by_seed = []
+    for seed in (10, 20, 30):
+        _, names, roles, wolves, _, _, prelude = game_mod.deal_roles(
+            7, seed, opener, num_werewolves=2, seer=True, name_pool=pool,
+            table_rules_prompt=True, parallel_cards=True,
+        )
+        inp, act, priv, vis = _build_multiturn_inputs(tok, prelude, 7, torch.device("cpu"))
+        B, A, T = inp.shape
+        # Public columns = columns where at least one active token is non-private
+        pub_cols = [t for t in range(T) if (act[0, :, t] & ~priv[0, :, t]).any().item()]
+        public_cols_by_seed.append((T, pub_cols))
+
+        # Verify zero direct attention leaks from Villager/Seer to Wolf private cards
+        inactive_flat = (~act.bool()).transpose(1, 2).reshape(B, T * A)
+        priv_flat = priv.bool().transpose(1, 2).reshape(B, T * A)
+        mask = build_matrix_causal_mask(B, A, T, torch.device("cpu"),
+                                        inactive_mask=inactive_flat, private_mask=priv_flat,
+                                        agent_visibility=vis)
+        for q_t in range(T):
+            for q_a in range(A):
+                if q_a in wolves:
+                    continue
+                for k_t in range(T):
+                    for k_a in wolves:
+                        if priv[0, k_a, k_t] and act[0, k_a, k_t]:
+                            assert mask[0, 0, q_t * A + q_a, k_t * A + k_a].item() < 0.0
+
+    # Total prelude length and every single public column position must match across all deals
+    assert len({t for t, _ in public_cols_by_seed}) == 1
+    assert public_cols_by_seed[0][1] == public_cols_by_seed[1][1] == public_cols_by_seed[2][1]
+
+    # End-to-end play_game with parallel_cards + seer_order=name_only + kill_order=name_only + fixed_night_columns
+    args = game_args(
+        num_players=7, num_werewolves=2, seer=True, werewolves_win="parity",
+        fixed_names=fixed, table_rules_prompt=True, parallel_cards=True,
+        ballot_order="name_first", kill_order="name_only", seer_order="name_only",
+        fixed_night_columns=90, max_days=2, max_discussion_columns=8, reason_tokens=4,
+    )
+    result = game_mod.play_game(model, tok, args, game_seed=11, record=True, log=lambda *a: None)
+    nights = [ph for ph in result["phases"] if ph["phase"] == "night"]
+    assert nights
+    if nights[0]["seer"] is not None:
+        assert "because" not in nights[0]["seer"]["text"]
+        assert nights[0]["seer"]["text"].endswith(".")
+    g = prepare_game(result, set(), RewardConfig(), max_agents=8, max_rounds=7, tokenizer=tok)
+    scfg = SamplingConfig(args.temperature, args.repetition_penalty, len(tok),
+                          args.activity_temperature, args.vote_temperature)
+    with torch.no_grad():
+        ev = evaluate_game(model, g, scfg, use_checkpoint=False)
+    assert (ev["ch_logp"] - g.ch_logp_rollout).abs().max().item() < 1e-4
+
+
+def test_run6_name_only_ballot_and_curriculum_schedule(tiny_policy):
+    model = tiny_policy
+    tok = WordTokenizer(1024)
+    # Linear schedule helper clamps at 0 and steps
+    assert game_mod.scheduled_value("200:500:300", 0, 600) == 200.0
+    assert game_mod.scheduled_value("200:500:300", 150, 600) == 350.0
+    assert game_mod.scheduled_value("200:500:300", 400, 600) == 500.0
+    assert game_mod.scheduled_value("", 150, 600) == 600.0
+    assert game_mod.scheduled_value("200:500:300", None, 600) == 600.0
+
+    # End-to-end game with ballot_order=name_only + curriculum discussion cap
+    fixed = "Alice,Brian,Clara,David,Emily,Frank,Hannah"
+    args = game_args(
+        num_players=7, num_werewolves=2, seer=True, werewolves_win="parity",
+        fixed_names=fixed, table_rules_prompt=True, parallel_cards=True,
+        ballot_order="name_only", kill_order="name_only", seer_order="name_only",
+        disc_cols_schedule="6:18:100", disc_cols_min_frac=1.0,
+        max_days=1, rescue_after=0, quiet_seconds=10.0,
+    )
+    res_early = game_mod.play_game(model, tok, args, game_seed=7, record=True,
+                                   log=lambda *a: None, curriculum_step=0)
+    res_late = game_mod.play_game(model, tok, args, game_seed=7, record=True,
+                                  log=lambda *a: None, curriculum_step=100)
+    d_early, d_late = res_early["phases"][0], res_late["phases"][0]
+    assert d_early["discussion_col_cap"] == 6 and d_early["discussion_columns"] <= 6
+    assert d_late["discussion_col_cap"] == 18 and d_late["discussion_columns"] <= 18
+    assert "and why" not in d_early["vote_prompt"]
+    for v in d_early["votes"]:
+        assert "because" not in v["text"]
+        assert v["text"].endswith(".")
+    # Ensure RL evaluation logp still matches rollout exactly for name_only ballots
+    g = prepare_game(res_early, set(), RewardConfig(), max_agents=8, max_rounds=7, tokenizer=tok)
+    scfg = SamplingConfig(args.temperature, args.repetition_penalty, len(tok),
+                          args.activity_temperature, args.vote_temperature)
+    with torch.no_grad():
+        ev = evaluate_game(model, g, scfg, use_checkpoint=False)
+    assert (ev["ch_logp"] - g.ch_logp_rollout).abs().max().item() < 1e-4
+
+
+def test_run6_early_silence_hinge_and_short_day_pooling():
+    from training.werewolf_rl.rewards import band_speaking_loss
+
+    # Construct 2 short days (30 cols each, 4 agents):
+    # - Day 1: agent 0 speaks cols 0..19, cols 20..29 all silent (consec silence >= 2 on cols 22..29)
+    # - Day 2: agent 1 speaks cols 0..19, cols 20..29 all silent
+    # Verify:
+    # 1) band_early_silence > 0 when target=25 and pushes q UP ONLY on silent cols (zero grad on active cols)
+    # 2) band_min_day_cols=40 pools rel_share across the 2 short days so agents 0 & 1 share equally
+    rows = []
+    grp = 0
+    for d, spk_a in ((1, 0), (2, 1)):
+        sil = 0
+        for c in range(30):
+            active = (c < 20)
+            for a in range(4):
+                is_spk = active and (a == spk_a)
+                rows.append((a, grp, float(d), float(c + 1 if is_spk else 0),
+                             1.0 if (active and a != spk_a and c >= 3) else 0.0,
+                             float(sil), 0.9 if is_spk else 0.05))
+            sil = 0 if active else sil + 1
+            grp += 1
+    spk_agent = torch.tensor([r[0] for r in rows], dtype=torch.long)
+    spk_group = torch.tensor([r[1] for r in rows], dtype=torch.long)
+    state = {
+        "day": torch.tensor([r[2] for r in rows], dtype=torch.float32),
+        "run": torch.tensor([r[3] for r in rows], dtype=torch.float32),
+        "other_mid": torch.tensor([r[4] for r in rows], dtype=torch.float32),
+        "silence": torch.tensor([r[5] for r in rows], dtype=torch.float32),
+    }
+    q = torch.tensor([r[6] for r in rows], dtype=torch.float32, requires_grad=True)
+    p_other = torch.zeros_like(q)
+
+    # Active early silence hinge (target=25 > silent start at col 22)
+    cfg_on = RewardConfig(band_early_silence_cols=25, band_early_silence_grace=2.0,
+                          band_early_silence_weight=1.0, band_min_day_cols=40)
+    loss_on, comp_on = band_speaking_loss(q, p_other, spk_agent, spk_group, state, cfg_on)
+    assert comp_on["band_early_silence"] > 0.0
+
+    # Isolate gradient of early silence alone: must push q UP (negative grad) on early silent cols,
+    # and ZERO grad on active speech cols (zero overlap side-effect).
+    q2 = q.detach().clone().requires_grad_(True)
+    loss_hi, _ = band_speaking_loss(q2, p_other, spk_agent, spk_group, state, cfg_on)
+    g_hi = torch.autograd.grad(loss_hi, q2, retain_graph=False)[0]
+    q3 = q.detach().clone().requires_grad_(True)
+    cfg_off = RewardConfig(band_early_silence_cols=0, band_min_day_cols=40)
+    loss_lo, comp_lo = band_speaking_loss(q3, p_other, spk_agent, spk_group, state, cfg_off)
+    g_lo = torch.autograd.grad(loss_lo, q3, retain_graph=False)[0]
+    assert comp_lo["band_early_silence"] == 0.0
+    dg = g_hi - g_lo
+    # Active speech columns (c < 20 -> sil == 0) must receive EXACTLY zero extra gradient
+    assert dg[state["silence"] < 2.0].abs().max().item() == 0.0
+    # Early silent columns (c in {22, 23, 24} -> sil in {2, 3, 4} and c < 25) receive negative gradient
+    early_sil_mask = (state["silence"] >= 2.0) & (state["silence"] <= 4.0)
+    assert (dg[early_sil_mask] < 0.0).all().item()
+
+    # Short-day pooling vs per-day: with band_min_day_cols=40, agents 0 & 1 pool across Days 1+2
+    # so band_rel_share drops substantially compared to penalizing each 30-col day separately.
+    _, comp_per_day = band_speaking_loss(q.detach(), p_other, spk_agent, spk_group, state,
+                                         RewardConfig(band_min_day_cols=0))
+    _, comp_pooled = band_speaking_loss(q.detach(), p_other, spk_agent, spk_group, state,
+                                        RewardConfig(band_min_day_cols=40))
+    assert comp_per_day["band_rel_share"] > 0.0
+    assert comp_pooled["band_rel_share"] < comp_per_day["band_rel_share"]
+
+
+
+

@@ -32,6 +32,7 @@ all its games. Any worker can take over leadership from the last checkpoint.
 
 from __future__ import annotations
 
+from dataclasses import replace as dc_replace
 import glob
 import itertools
 import json
@@ -52,7 +53,7 @@ from .core import (
     set_trainable, turn_advantages,
 )
 from .critic import MultiLayerResidualCritic, RoleConditionedEMA, default_tap_layers, explained_variance
-from .game import ROLES
+from .game import ROLES, scheduled_value
 from .ppo import LossConfig, SamplingConfig, evaluate_game, game_losses, prepare_game, vote_advantages
 from .rewards import RewardConfig, exempt_token_ids
 
@@ -415,6 +416,12 @@ class TrainerWorker:
 
     def _grad_task(self, step, task):
         scale = 1024.0 if self.dtype == torch.float16 else 1.0
+        reward_cfg = self.reward_cfg
+        if reward_cfg.band_early_silence_schedule:
+            prog = max(0, step - getattr(self.args, "critic_warmup_steps", 0))
+            eff_cols = int(round(scheduled_value(
+                reward_cfg.band_early_silence_schedule, prog, reward_cfg.band_early_silence_cols)))
+            reward_cfg = dc_replace(reward_cfg, band_early_silence_cols=eff_cols)
         for _attempt in range(6):
             for p in self.params.values():
                 p.grad = None
@@ -431,7 +438,7 @@ class TrainerWorker:
                     cur = evaluate_game(self.model, g, self.scfg, chunk=self.args.token_chunk,
                                         detach_activity_conv=self.loss_cfg.conv_grad_scope == "activity_only")
                     loss, stats = game_losses(g, cur, dev(prep["old"]), dev(prep["ref"]), dev(adv),
-                                              self.reward_cfg, self.loss_cfg, task["norm"])
+                                              reward_cfg, self.loss_cfg, task["norm"])
                 (loss * scale).backward()
                 for k, v in stats.items():
                     stats_sum[k] = stats_sum.get(k, 0.0) + v

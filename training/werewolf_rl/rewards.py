@@ -49,6 +49,15 @@ class RewardConfig:
     band_max_utt_sd: float = 10.0
     band_silence_hi: float = 0.202      # human silence_fraction k=2 upper (mean 0.147, sd 0.028)
     band_silence_sd: float = 0.028
+    # Unforced early-day consecutive-silence hinge: penalizes dead air (>= grace cols) only before
+    # band_early_silence_cols so conversations stay alive organically without forced rescues (0 = off).
+    band_early_silence_cols: int = 0
+    band_early_silence_schedule: str = ""  # optional 'start:end:steps' ramp for band_early_silence_cols
+    band_early_silence_grace: float = 2.0
+    band_early_silence_weight: float = 1.0
+    # Pool band_rel_share and band_interrupt across short days (< band_min_day_cols) to eliminate
+    # small-denominator bias during early curriculum stages (0 = legacy per-day always).
+    band_min_day_cols: int = 0
     band_filler_hi: float = 0.18        # human filler_share k=2=0.158 + headroom; crushes token spam
     band_filler_sd: float = 0.025
     lambda_filler: float = 0.03
@@ -359,7 +368,7 @@ def band_speaking_loss(q, p_other, spk_agent, spk_group, state, cfg: RewardConfi
     """
     zero = q.new_zeros(())
     names = ("band_overlap", "band_interrupt", "band_utt_len", "band_short_share",
-             "band_rel_share", "band_max_utt", "band_silence")
+             "band_rel_share", "band_max_utt", "band_silence", "band_early_silence")
     if not q.numel() or "day" not in state:
         return zero, {k: 0.0 for k in names}
     day = state["day"]
@@ -373,12 +382,28 @@ def band_speaking_loss(q, p_other, spk_agent, spk_group, state, cfg: RewardConfi
     if not days:
         return zero, {k: 0.0 for k in names}
 
+    def _rel_share_hinge(rel_share):
+        if cfg.band_rel_share_mode == "log":
+            eps = 0.20
+            val = torch.log(rel_share.clamp(min=0.0) + eps)
+            lo = math.log(max(cfg.band_rel_share_lo, 0.25) + eps)
+            hi = math.log(cfg.band_rel_share_hi + eps)
+            return band_hinge(val, lo, hi, cfg.band_rel_share_sd)
+        return band_hinge(rel_share, cfg.band_rel_share_lo, cfg.band_rel_share_hi, cfg.band_rel_share_sd)
+
     buckets = {k: [] for k in names}
+    short_rel_spk, short_rel_eq = {}, {}
+    short_int_num, short_int_den = [], []
     for d in days:
         m_d = day == float(d)
         agents = spk_agent[m_d].unique().tolist()
         if not agents:
             continue
+        grps = spk_group[m_d]
+        uniq_g, inv = torch.unique(grps, return_inverse=True)
+        day_n_cols = int(uniq_g.numel())
+        is_short_day = cfg.band_min_day_cols > 0 and day_n_cols < cfg.band_min_day_cols
+
         day_forced = forced_tok[m_d].sum() if forced_tok is not None else zero
         day_tot = (q[m_d].sum() + day_forced).detach()
         n_alive = len(agents)
@@ -411,17 +436,12 @@ def band_speaking_loss(q, p_other, spk_agent, spk_group, state, cfg: RewardConfi
                     buckets["band_short_share"].append(
                         band_hinge(short_share, None, cfg.band_short_hi, cfg.band_short_sd))
             # Relative speaking share (player-count normalized: 1.0 = equal).
-            if float(day_tot) >= 20.0:
+            if is_short_day:
+                short_rel_spk[a] = short_rel_spk.get(a, zero) + exp_spk_tot
+                short_rel_eq[a] = short_rel_eq.get(a, zero) + (day_tot / float(n_alive))
+            elif float(day_tot) >= 20.0:
                 rel_share = (n_alive * exp_spk_tot) / day_tot
-                if cfg.band_rel_share_mode == "log":
-                    eps = 0.20
-                    val = torch.log(rel_share.clamp(min=0.0) + eps)
-                    lo = math.log(max(cfg.band_rel_share_lo, 0.25) + eps)
-                    hi = math.log(cfg.band_rel_share_hi + eps)
-                    buckets["band_rel_share"].append(band_hinge(val, lo, hi, cfg.band_rel_share_sd))
-                else:
-                    buckets["band_rel_share"].append(
-                        band_hinge(rel_share, cfg.band_rel_share_lo, cfg.band_rel_share_hi, cfg.band_rel_share_sd))
+                buckets["band_rel_share"].append(_rel_share_hinge(rel_share))
             # Single-utterance tail guard past human utterance_tokens k=2 upper (35 tokens).
             over = torch.relu(runa - cfg.band_max_utt_tokens) / max(cfg.band_max_utt_sd, 1e-6)
             if bool((over > 0).any()):
@@ -434,23 +454,55 @@ def band_speaking_loss(q, p_other, spk_agent, spk_group, state, cfg: RewardConfi
         # backchannel ("I agree") by a player with 4 turns/day is not penalized as 25%.
         sil_d = m_d & (run == 0)
         if sil_d.any():
-            exp_starts = q[sil_d].sum().detach().clamp(min=5.0)
-            int_rate = (q[sil_d] * other_mid[sil_d]).sum() / exp_starts
-            buckets["band_interrupt"].append(
-                band_hinge(int_rate, None, cfg.band_interrupt_hi, cfg.band_interrupt_sd))
+            if is_short_day:
+                short_int_num.append((q[sil_d] * other_mid[sil_d]).sum())
+                short_int_den.append(q[sil_d].sum())
+            else:
+                exp_starts = q[sil_d].sum().detach().clamp(min=5.0)
+                int_rate = (q[sil_d] * other_mid[sil_d]).sum() / exp_starts
+                buckets["band_interrupt"].append(
+                    band_hinge(int_rate, None, cfg.band_interrupt_hi, cfg.band_interrupt_sd))
 
         # Day silence fraction: mean_c prod_{a in c} (1 - q_{a,c}), zeroed on columns with a
         # mid-sentence (unrecorded) speaker so --turn_end sentence doesn't hallucinate silence.
-        grps = spk_group[m_d]
-        uniq_g, inv = torch.unique(grps, return_inverse=True)
         log_q = torch.log1p(-q[m_d].clamp(0.0, 1.0 - 1e-6))
         col_log_quiet = torch.zeros(uniq_g.numel(), device=q.device, dtype=q.dtype).index_add_(0, inv, log_q)
         col_quiet = torch.exp(col_log_quiet)
+        col_forced = None
         if any_forced is not None:
             col_forced = torch.zeros(uniq_g.numel(), device=q.device, dtype=q.dtype).index_add_(0, inv, any_forced[m_d])
             col_quiet = torch.where(col_forced > 0.5, torch.zeros_like(col_quiet), col_quiet)
         sil_frac = col_quiet.mean()
         buckets["band_silence"].append(band_hinge(sil_frac, None, cfg.band_silence_hi, cfg.band_silence_sd))
+
+        # Unforced early-day consecutive-silence hinge: pushes P(speak) up ONLY during dead air
+        # (>= band_early_silence_grace silent cols) before band_early_silence_cols, never during speech.
+        if cfg.band_early_silence_cols > 0 and "silence" in state:
+            col_idx = torch.arange(day_n_cols, device=q.device)
+            col_sil = q.new_zeros(day_n_cols)
+            col_sil[inv] = state["silence"][m_d]
+            early_m = (col_idx < cfg.band_early_silence_cols) & (col_sil >= cfg.band_early_silence_grace)
+            if col_forced is not None:
+                early_m = early_m & (col_forced <= 0.5)
+            if bool(early_m.any()):
+                ramp = (col_sil[early_m] - cfg.band_early_silence_grace + 1.0).clamp(max=4.0) / 2.0
+                denom = float(max(1, min(day_n_cols, cfg.band_early_silence_cols)))
+                early_pen = (ramp * col_quiet[early_m] * col_quiet[early_m]).sum() / denom
+                buckets["band_early_silence"].append(cfg.band_early_silence_weight * early_pen)
+            else:
+                buckets["band_early_silence"].append(zero)
+
+    # Flush pooled short-day bands (eliminates small-sample distortion on short curriculum days).
+    if short_rel_spk:
+        for a, spk_sum in short_rel_spk.items():
+            eq_sum = short_rel_eq[a]
+            if float(eq_sum) >= 15.0:
+                buckets["band_rel_share"].append(_rel_share_hinge(spk_sum / eq_sum))
+    if short_int_num:
+        pooled_den = torch.stack(short_int_den).sum().detach().clamp(min=5.0)
+        pooled_rate = torch.stack(short_int_num).sum() / pooled_den
+        buckets["band_interrupt"].append(
+            band_hinge(pooled_rate, None, cfg.band_interrupt_hi, cfg.band_interrupt_sd))
 
     total = zero
     comp = {}

@@ -115,7 +115,11 @@ def _build_multiturn_inputs(tokenizer, turns, num_agents, device, placeholder_to
     convention: ``agent_visibility[0, owner, viewer] = True`` iff ``viewer``
     may attend to ``owner``'s private cells; self is always visible.
     """
-    any_private = any(t.get("visible_to") is not None for t in turns)
+    any_private = any(
+        (t.get("visible_to") is not None)
+        or any(st.get("visible_to") is not None for st in t.get("parallel", ()))
+        for t in turns
+    )
     visibility = [[a == b for b in range(num_agents)] for a in range(num_agents)]
 
     id_cols, active_cols, private_cols = [], [], []
@@ -125,6 +129,35 @@ def _build_multiturn_inputs(tokenizer, turns, num_agents, device, placeholder_to
                 id_cols.append([placeholder_token_id] * num_agents)
                 active_cols.append([False] * num_agents)
                 private_cols.append([False] * num_agents)
+            continue
+        if "parallel" in turn:
+            # Place every sub-turn simultaneously starting at the same column
+            # (each in its own speaker row) so private turns of differing lengths
+            # cannot leak their token counts through RoPE column gaps.
+            items = []
+            for st in turn["parallel"]:
+                sp = st["speaker"]
+                txt = st["text"]
+                vis = st.get("visible_to")
+                if vis is not None:
+                    for viewer in vis:
+                        visibility[sp][viewer] = True
+                tids = tokenizer(txt, add_special_tokens=False)["input_ids"] if txt else []
+                items.append((sp, tids, vis is not None))
+            width = max((len(tids) for _, tids, _ in items), default=0)
+            width = max(width, int(turn.get("pad_to", 0)))
+            for c in range(width):
+                col_ids = [placeholder_token_id] * num_agents
+                col_active = [False] * num_agents
+                col_private = [False] * num_agents
+                for sp, tids, is_priv in items:
+                    if c < len(tids):
+                        col_ids[sp] = tids[c]
+                        col_active[sp] = True
+                        col_private[sp] = is_priv
+                id_cols.append(col_ids)
+                active_cols.append(col_active)
+                private_cols.append(col_private)
             continue
         speaker = turn["speaker"]
         text = turn["text"]

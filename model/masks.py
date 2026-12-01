@@ -160,16 +160,40 @@ def build_matrix_causal_mask_new_column_queries(
     """
     if seq_len < 1:
         raise ValueError("seq_len must be at least 1")
-    full = build_matrix_causal_mask(
-        batch_size=batch_size,
-        num_agents=num_agents,
-        seq_len=seq_len,
-        device=device,
-        dtype=dtype,
-        allow_same_column=allow_same_column,
-        inactive_mask=inactive_mask,
-        private_mask=private_mask,
-        agent_visibility=agent_visibility,
-    )
-    flat = num_agents * seq_len
-    return full[:, :, flat - num_agents : flat, :]
+    seq = num_agents * seq_len
+    q = torch.arange(seq - num_agents, seq, device=device)  # [A]
+    k = torch.arange(seq, device=device)                     # [S]
+    tq = (q // num_agents).view(num_agents, 1)               # [A, 1] (all == seq_len - 1)
+    tk = (k // num_agents).view(1, seq)                      # [1, S]
+    aq = (q % num_agents).view(num_agents, 1)                # [A, 1]
+    ak = (k % num_agents).view(1, seq)                       # [1, S]
+    diag = q.view(num_agents, 1) == k.view(1, seq)           # [A, S]
+
+    if allow_same_column:
+        base_allowed = tk <= tq
+    else:
+        base_allowed = (tk < tq) | diag
+
+    if dtype in (torch.float16, torch.bfloat16):
+        neg = torch.tensor(-1e4, dtype=dtype, device=device)
+    else:
+        neg = torch.tensor(torch.finfo(dtype).min, dtype=dtype, device=device)
+    zero = torch.tensor(0.0, dtype=dtype, device=device)
+
+    if inactive_mask is None and private_mask is None:
+        mask_2d = torch.where(base_allowed, zero, neg)       # [A, S]
+        return mask_2d.view(1, 1, num_agents, seq).expand(batch_size, 1, num_agents, seq).contiguous()
+
+    allowed = base_allowed.unsqueeze(0).expand(batch_size, num_agents, seq)  # [B, A, S]
+    if inactive_mask is not None:
+        key_inactive = inactive_mask.to(torch.bool).to(device).view(batch_size, 1, seq)
+        allowed = allowed & ~(key_inactive & (~diag).unsqueeze(0))
+
+    if private_mask is not None and agent_visibility is not None:
+        key_private = private_mask.to(torch.bool).to(device).view(batch_size, 1, seq)
+        vis = agent_visibility.to(torch.bool).to(device)     # [B, A, A]
+        vis_qk = vis[:, ak.expand(num_agents, seq), aq.expand(num_agents, seq)]  # [B, A, S]
+        allowed = allowed & ~(key_private & (~vis_qk) & (~diag).unsqueeze(0))
+
+    mask_2d = torch.where(allowed, zero, neg)                # [B, A, S]
+    return mask_2d.view(batch_size, 1, num_agents, seq).contiguous()

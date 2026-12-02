@@ -60,6 +60,9 @@ def parse_args(argv=None):
     p.add_argument("--max_lag", type=int, default=1, help="Games this many versions behind still count as fresh.")
     p.add_argument("--poll", type=float, default=60.0, help="Seconds between queue checks (extras).")
     p.add_argument("--max_consecutive_failures", type=int, default=3)
+    p.add_argument("--sft_reference_games", type=int, default=0,
+                   help="Before training starts, the players together play this many games with the untouched "
+                        "SFT policy (v0) into RUN/reference/sft (never trained on): the reports' SFT baseline.")
     p.add_argument("--device", default="cuda")
     add_game_args(p)
     return p.parse_args(argv)
@@ -180,7 +183,10 @@ def _play_loop(args, run, model, tokenizer, name_pool, kind, label, loaded, devi
                 log(f"could not load v{version} yet ({exc}); retrying")
                 time.sleep(10)
                 continue
-        if cont.fresh_count(run, loaded - args.max_lag) >= args.max_pool:
+        ticket = None
+        if loaded == 0 and getattr(args, "sft_reference_games", 0) > 0:
+            ticket = cont.claim_reference_ticket(run, args.sft_reference_games)
+        if ticket is None and cont.fresh_count(run, loaded - args.max_lag) >= args.max_pool:
             progress.update(state="pool full, waiting for a training step", phase=None, game_t0=None)
             time.sleep(30)
             continue
@@ -214,16 +220,20 @@ def _play_loop(args, run, model, tokenizer, name_pool, kind, label, loaded, devi
         seconds = time.time() - t0
         failures = 0
         games += 1
-        cont.write_game(run, result, loaded, label, seed, seconds)
+        if ticket is not None:
+            cont.write_reference_game(run, result, loaded, label, seed, seconds)
+        else:
+            cont.write_game(run, result, loaded, label, seed, seconds)
         cont.record_time(run, f"game_{kind}", seconds, columns=result["matrix_columns"], winner=result["winner"],
                          days=result["days_played"], version=loaded, gpu=label,
-                         rule=result.get("werewolves_win"))
+                         rule=result.get("werewolves_win"), reference=ticket is not None)
         minutes = (minutes + [seconds / 60])[-20:]
         progress.update(state="between games", phase=None, game_t0=None, games=games,
                         last={"winner": result["winner"], "days": result["days_played"],
                               "minutes": round(seconds / 60, 1)},
                         avg_minutes=round(sum(minutes) / len(minutes), 1))
-        log(f"game {games}: v{loaded} seed={seed} {seconds:.0f}s winner={result['winner']} "
+        log(f"game {games}{f' (SFT reference #{ticket})' if ticket is not None else ''}: v{loaded} seed={seed} "
+            f"{seconds:.0f}s winner={result['winner']} "
             f"days={result['days_played']} columns={result['matrix_columns']}")
         if device.type == "cuda":
             torch.cuda.empty_cache()

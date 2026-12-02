@@ -130,8 +130,10 @@ def test_status_page_and_phone_report(run):
     assert "last 4 games: Village won 50%" in page and "(+1 under older rules)" in page
     phone = rp.format_report(s)
     assert "someone" not in phone and "behind an older job" in phone      # no other users' names in pushes
-    assert " g0 train leading: step 3 (epoch1_grads)" in phone and " g4 play playing: game 13" in phone
-    assert "v100b 4xV100 dh-dgx1-1 (20h00m left): all 4 IDLE" in phone
+    # one line per job with its GPUs' states, then the last hour's training block (run_report)
+    assert "v100 8xV100 dh-dgx1-2 (20h00m left): 3 training, 1 leading, 1 playing" in phone
+    assert "v100b 4xV100 dh-dgx1-1 (20h00m left): 4 IDLE (no python here runs torch on the GPU)" in phone
+    assert "Training (last h): 1 step" in phone and "Games (last h): 1 trained on" in phone
     assert len(phone) < 3900
 
 

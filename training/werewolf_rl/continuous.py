@@ -25,6 +25,7 @@ Game file names start with the policy version that played them
 
 from __future__ import annotations
 
+import errno
 import glob
 import json
 import os
@@ -80,6 +81,35 @@ def halt_reason(run_dir):
         return "PAUSE file"
     return None
 
+def is_stale_handle(exc):
+    """Whether ``exc`` is NFS's "Stale file handle" (ESTALE).
+
+    Files that processes on other nodes replace atomically (the leader lease, heartbeats,
+    ``weights/LATEST``, ...) can go stale between this node's open() and read(); opening the
+    path again reaches the current file. torch.load reports it as a RuntimeError.
+    """
+    return getattr(exc, "errno", None) == errno.ESTALE or "Stale file handle" in str(exc)
+
+def nfs_retry(fn, *args, tries=6, **kwargs):
+    """``fn(*args, **kwargs)`` (which opens a file by path), retried on a stale NFS handle
+    (backoff 0.05, 0.1, ... 0.8 s). Other errors, and the last stale one, are raised."""
+    for k in range(tries):
+        try:
+            return fn(*args, **kwargs)
+        except (OSError, RuntimeError) as exc:
+            if k == tries - 1 or not is_stale_handle(exc):
+                raise
+            time.sleep(0.05 * 2 ** k)
+
+def _read_text(path):
+    with open(path) as f:
+        return f.read()
+
+def load_json(path):
+    """``json.load`` of ``path``, retried on a stale NFS handle (FileNotFoundError and
+    ValueError still raise, for the caller to handle)."""
+    return json.loads(nfs_retry(_read_text, path))
+
 def atomic_write_json(path, obj):
     tmp = f"{path}.tmp{os.getpid()}"
     with open(tmp, "w") as f:
@@ -95,9 +125,8 @@ def apply_game_config(run_dir, args):
     path = run_paths(run_dir)["config"]
     if not os.path.isfile(path):
         return False
-    with open(path) as f:
-        for k, v in json.load(f).items():
-            setattr(args, k, v)
+    for k, v in load_json(path).items():
+        setattr(args, k, v)
     return True
 
 # ----------------------------------------------------------------------------
@@ -106,8 +135,7 @@ def apply_game_config(run_dir, args):
 def latest_version(run_dir):
     path = os.path.join(run_paths(run_dir)["weights"], "LATEST")
     try:
-        with open(path) as f:
-            return int(f.read().strip())
+        return int(nfs_retry(_read_text, path).strip())
     except (FileNotFoundError, ValueError):
         return 0
 
@@ -139,7 +167,7 @@ def load_weights(run_dir, model, version):
     """Copy published policy ``version`` into ``model`` (dtype/device converted)."""
     import torch
 
-    state = torch.load(weights_path(run_dir, version), map_location="cpu")
+    state = nfs_retry(torch.load, weights_path(run_dir, version), map_location="cpu")
     named = dict(model.named_parameters())
     missing = [n for n in state if n not in named]
     if missing:
@@ -170,6 +198,44 @@ def write_game(run_dir, result, version, gpu_label, seed, seconds):
     os.replace(path + ".tmp", path)
     return path
 
+def reference_dir(run_dir):
+    """RUN/reference/sft: the SFT reference batch (full recordings), never trained on."""
+    return os.path.join(run_dir, "reference", "sft")
+
+def claim_reference_ticket(run_dir, target):
+    """Claim one of ``target`` SFT reference games (exclusive file create, so exactly ``target``
+    are handed out across every player). Returns the ticket number, or None when all are taken."""
+    if target <= 0:
+        return None
+    folder = os.path.join(reference_dir(run_dir), "tickets")
+    os.makedirs(folder, exist_ok=True)
+    for i in range(target):
+        try:
+            fd = os.open(os.path.join(folder, f"{i:04d}"), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o640)
+        except FileExistsError:
+            continue
+        os.write(fd, f"{socket.gethostname().split('.')[0]} {os.getpid()} {time.time():.0f}\n".encode())
+        os.close(fd)
+        return i
+    return None
+
+def write_reference_game(run_dir, result, version, gpu_label, seed, seconds):
+    """Save a finished SFT reference game (with its recording) outside the training pool."""
+    import torch
+
+    folder = reference_dir(run_dir)
+    os.makedirs(folder, exist_ok=True)
+    host = socket.gethostname().split(".")[0]
+    path = os.path.join(folder, f"v{version:06d}_{host}_{gpu_label}_{seed}.pt")
+    result = dict(result, pool_meta={"version": version, "gpu": gpu_label, "host": host, "seed": seed,
+                                     "seconds": seconds, "finished": time.time(), "reference": "sft"})
+    torch.save(result, path + ".tmp")
+    os.replace(path + ".tmp", path)
+    return path
+
+def reference_games(run_dir):
+    return sorted(glob.glob(os.path.join(reference_dir(run_dir), "v*.pt")))
+
 def pool_games(run_dir):
     """Finished games waiting in the pool, oldest version first, then oldest file."""
     files = glob.glob(os.path.join(run_paths(run_dir)["incoming"], "v*.pt"))
@@ -188,7 +254,7 @@ def archive_game(run_dir, path, keep_rollout=False, reason="used"):
         shutil.move(path, os.path.join(archive, os.path.basename(path)))
         return
     try:
-        result = torch.load(path, map_location="cpu", weights_only=False)
+        result = nfs_retry(torch.load, path, map_location="cpu", weights_only=False)
         result = {k: v for k, v in result.items() if k != "rollout"}
         result["pool_meta"] = dict(result.get("pool_meta", {}), archived_as=reason)
         with open(os.path.join(archive, base + ".json"), "w") as f:
@@ -449,8 +515,7 @@ def chain_check(run_dir, role, prev_job, max_crashes=3, state_of=job_state, aler
         return "stop", "STOP file present"
     path = os.path.join(paths["chain"], f"{role}.json")
     try:
-        with open(path) as f:
-            status = json.load(f)
+        status = load_json(path)
     except (FileNotFoundError, ValueError):
         status = {"consecutive_crashes": 0, "history": []}
     run_name = os.path.basename(os.path.normpath(run_dir))
@@ -524,8 +589,7 @@ def choose_extra_role(run_dir, identity=None, alive=None):
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, re.sub(r"[^\w.-]", "_", f"gpu_{host}_{gpu}") + ".json")
     try:
-        with open(path) as f:
-            last = json.load(f).get("last_role")
+        last = load_json(path).get("last_role")
     except (FileNotFoundError, ValueError):
         last = None
     if last in ("train", "play"):

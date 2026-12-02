@@ -15,7 +15,8 @@
 #   (chain_run_node) until the time limit.
 # chain_run_node: trainer.py on the first chain_train_gpus GPUs (chains: all by
 #   default; gap jobs: none unless standing in for a chain's trainers), player.py
-#   on the rest; a process that fails is restarted up to 3 times.
+#   on the rest; a process that fails is restarted up to 3 times in a row (one that ran
+#   CHAIN_HEALTHY_RUN (1800) s or more before failing starts the count again).
 #
 # Holding (main chains; gap chains and HOLD_ON_FAILURE=0 do not): a job never
 # hands its GPUs back before its time limit unless STOP exists. A process that
@@ -28,6 +29,15 @@
 # no trainer or player runs -- they leave at once -- but the job keeps its GPUs
 # and its queued follow-ups; when start.sh removes PAUSE, each GPU starts again
 # with the code and settings then on disk.
+#
+# No-queue mode (CHAIN_DEPTH=0): nothing is queued ahead. A main chain job submits its own
+# successor SUCCESSOR_LEAD (300) s before its time limit (_chain_successor_watch), so the next
+# job waits in line only for those last minutes. The DAILY_REPORT_ROLE chain sends the detailed
+# ntfy run report (report.py daily) DAILY_REPORT_LEAD (900) s before its time limit.
+#
+# Multi-node jobs (CHAINS role:partition:PERxNODES): the batch script runs the guard, alerts and
+# watchers once, then `srun` starts chain_node_start on every node; each node picks its own
+# python and numbers its GPU slots NODE x PER + i, so logs and game names stay unique.
 #
 # Needs (exported by start.sh / keeper, inherited job to job): REPO RUN_DIR
 # CHAIN_ROLE CHAIN_SCRIPT; PREV_JOB is set for every follow-up job.
@@ -74,19 +84,112 @@ chain_start() {
   _chain_top_up
   # Every job that starts got GPUs: say which, where and whether they work.
   _chain_gpu_alert "${ran:-0}" "$hold"
-  local _watch_pid=""
+  local _watch_pids=""
   if _chain_is_gap; then
     _chain_yield_watch &
-    _watch_pid=$!
+    _watch_pids="$!"
   else
     _chain_grow_watch </dev/null >/dev/null 2>&1 &
-    _watch_pid=$!
+    _watch_pids="$!"
+    if [ "${CHAIN_DEPTH:-0}" -le 0 ]; then
+      _chain_successor_watch </dev/null &
+      _watch_pids="$_watch_pids $!"
+    fi
+    if [ -n "${DAILY_REPORT_ROLE:-}" ] && [ "$CHAIN_ROLE" = "$DAILY_REPORT_ROLE" ]; then
+      # A daily report that is overdue (the previous job ended early) goes out now.
+      "$CHAIN_PY3" -m training.werewolf_rl.report daily --run_dir "$RUN_DIR" --send --if_due \
+        >> "$RUN_DIR/logs/daily_report.log" 2>&1 </dev/null &
+    fi
   fi
-  [ -n "$_watch_pid" ] && trap 'kill "$_watch_pid" 2>/dev/null || true' EXIT
-  _chain_main "$hold"
+  # shellcheck disable=SC2064  # expand the pids now
+  [ -n "$_watch_pids" ] && trap "kill $_watch_pids 2>/dev/null || true" EXIT
+  if [ "${SLURM_JOB_NUM_NODES:-1}" -gt 1 ]; then
+    _chain_multi_node "$hold"
+  else
+    _chain_main "$hold"
+  fi
   local _rc=$?
-  [ -n "$_watch_pid" ] && kill "$_watch_pid" 2>/dev/null || true
+  # shellcheck disable=SC2086
+  [ -n "$_watch_pids" ] && kill $_watch_pids 2>/dev/null || true
   exit "$_rc"
+}
+
+# _chain_multi_node [HOLD_REASON]: run chain_node_start on every node of this job (one srun task
+# per node, all of each node's GPUs). Returns when every node's task has ended.
+_chain_multi_node() {
+  local hold="${1:-}" per="${SLURM_GPUS_ON_NODE:-$(chain_gpus)}"
+  echo "[chain:$CHAIN_ROLE] $(date '+%F %T') starting $SLURM_JOB_NUM_NODES nodes ($SLURM_JOB_NODELIST), $per GPUs each"
+  CHAIN_HOLD_REASON="$hold" srun --nodes="$SLURM_JOB_NUM_NODES" --ntasks="$SLURM_JOB_NUM_NODES" \
+    --ntasks-per-node=1 --cpus-per-task="${SLURM_CPUS_PER_TASK:-1}" --gres="gpu:$per" --overlap --kill-on-bad-exit=0 \
+    --export=ALL bash -c 'source "$REPO/scripts/training/werewolf_continuous/chain.sh" && chain_node_start'
+}
+
+# One node of a multi-node job (srun task): its own python check, GPU slots NODE x PER + i.
+chain_node_start() {
+  cd "$REPO" || exit 1
+  if [ -f "$RUN_DIR/launch.env" ]; then
+    # shellcheck disable=SC1091
+    source "$RUN_DIR/launch.env"
+  fi
+  local hold="${CHAIN_HOLD_REASON:-}" per
+  IFS=, read -ra _devs <<< "${CUDA_VISIBLE_DEVICES:-0}"
+  per="${#_devs[@]}"
+  export CHAIN_SLOT_BASE=$(( ${SLURM_NODEID:-0} * per )) CHAIN_NODE_TAG="n${SLURM_NODEID:-0}"
+  echo "[chain:$CHAIN_ROLE] $(date '+%F %T') node $(hostname -s) (node ${SLURM_NODEID:-0}): GPUs ${CUDA_VISIBLE_DEVICES:-?}, slots $CHAIN_SLOT_BASE-$(( CHAIN_SLOT_BASE + per - 1 ))"
+  _chain_env
+  if [ -n "${CHAIN_ENV_ERROR:-}" ]; then
+    echo "[chain] $CHAIN_ENV_ERROR"
+    chain_notify gave_up "Werewolf RL ${RUN_NAME:-?}: job $SLURM_JOB_ID on $(hostname -s) (node ${SLURM_NODEID:-0} of $SLURM_JOB_NUM_NODES): $CHAIN_ENV_ERROR The job keeps its GPUs, idle; fix it and run start.sh ${RUN_NAME:-run1} to retry at once."
+    hold="${hold:-$CHAIN_ENV_ERROR}"
+  fi
+  _chain_main "$hold"
+}
+
+# Seconds left before this job's time limit (from squeue; nothing printed if unknown).
+_chain_seconds_left() {
+  local left d=0 h=0 m=0 sec=0 rest
+  left="$(squeue -h -j "$SLURM_JOB_ID" -o '%L' 2>/dev/null | head -n 1 | tr -d ' ')"
+  case "$left" in
+    ""|UNLIMITED|INVALID|NOT_SET) return 1 ;;
+  esac
+  if [[ "$left" == *-* ]]; then d="${left%%-*}"; rest="${left#*-}"; else rest="$left"; fi
+  IFS=: read -ra _p <<< "$rest"
+  case "${#_p[@]}" in
+    3) h="${_p[0]}"; m="${_p[1]}"; sec="${_p[2]}" ;;
+    2) m="${_p[0]}"; sec="${_p[1]}" ;;
+    1) sec="${_p[0]}" ;;
+  esac
+  echo $(( 10#$d * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$sec ))
+}
+
+# No-queue mode, main chains: near the time limit send the daily report (DAILY_REPORT_ROLE) and
+# submit this chain's next job (same size, no dependency): it waits in line for at most
+# SUCCESSOR_LEAD seconds, then takes over. Skipped at STOP or if a successor is already queued.
+_chain_successor_watch() {
+  local left out opts reported=0
+  while sleep "${SUCCESSOR_POLL:-60}"; do
+    [ -f "$RUN_DIR/STOP" ] && return 0
+    left="$(_chain_seconds_left)" || continue
+    if [ "$reported" = 0 ] && [ -n "${DAILY_REPORT_ROLE:-}" ] && [ "$CHAIN_ROLE" = "$DAILY_REPORT_ROLE" ] \
+        && [ "$left" -le "${DAILY_REPORT_LEAD:-900}" ]; then
+      reported=1
+      "${CHAIN_PY3:-python}" -m training.werewolf_rl.report daily --run_dir "$RUN_DIR" --send \
+        >> "$RUN_DIR/logs/daily_report.log" 2>&1 || true
+    fi
+    [ "$left" -gt "${SUCCESSOR_LEAD:-300}" ] && continue
+    if [ -n "$(squeue -h -u "$USER" -n "$SLURM_JOB_NAME" -t PD -o '%i' 2>/dev/null)" ]; then
+      echo "[chain:$CHAIN_ROLE] $(date '+%F %T') a successor is already queued"
+      return 0
+    fi
+    opts="$(chain_opts)"
+    # shellcheck disable=SC2086  # opts is a list of options
+    if out=$(sbatch $opts --job-name="$SLURM_JOB_NAME" --export="ALL,PREV_JOB=$SLURM_JOB_ID" "$CHAIN_SCRIPT" 2>&1); then
+      echo "[chain:$CHAIN_ROLE] $(date '+%F %T') job $SLURM_JOB_ID submitted its successor: $out ($opts)" \
+        | tee -a "$RUN_DIR/chain/${CHAIN_ROLE}_jobs.log"
+      return 0
+    fi
+    echo "[chain:$CHAIN_ROLE] $(date '+%F %T') successor sbatch failed (retrying in a minute): $out"
+  done
 }
 
 # Main chains keep their GPUs until the time limit whatever happens (HOLD_ON_FAILURE=0
@@ -108,7 +211,7 @@ _chain_main() {
       reason="every GPU process of this job stopped before the time limit (last status $rc)"
       chain_notify gave_up "Werewolf RL $RUN_NAME: $CHAIN_ROLE job $SLURM_JOB_ID on $(hostname -s): $reason. It keeps its GPUs, idle, until its time limit; run start.sh $RUN_NAME to retry at once."
     fi
-    _chain_wait_retry job "$reason" || return 0
+    _chain_wait_retry "job${CHAIN_NODE_TAG:-}" "$reason" || return 0
     reason=""
     _chain_env  # a fix may change which python works
     [ -n "${CHAIN_ENV_ERROR:-}" ] && reason="$CHAIN_ENV_ERROR"
@@ -228,8 +331,10 @@ chain_run_node() {
   IFS=, read -ra devs <<< "${CUDA_VISIBLE_DEVICES:-0}"
   ntrain="$(chain_train_gpus "${#devs[@]}")"
   echo "[main] GPUs ${devs[*]}: first $ntrain train, the rest play"
+  local base="${CHAIN_SLOT_BASE:-0}"
   for i in "${!devs[@]}"; do
-    if [ "$i" -lt "$ntrain" ]; then _chain_slot train "$i" "${devs[$i]}" & else _chain_slot play "$i" "${devs[$i]}" & fi
+    if [ "$i" -lt "$ntrain" ]; then _chain_slot train "$((base + i))" "${devs[$i]}" &
+    else _chain_slot play "$((base + i))" "${devs[$i]}" & fi
     pids+=($!)
   done
   for pid in "${pids[@]}"; do
@@ -239,13 +344,14 @@ chain_run_node() {
 }
 
 _chain_slot() {  # what slot dev
-  local what=$1 slot=$2 dev=$3 restarts=0 rc log
+  local what=$1 slot=$2 dev=$3 restarts=0 rc log started
   log="$RUN_DIR/logs/${CHAIN_ROLE}_${SLURM_JOB_ID}_${what}${slot}.log"
   mkdir -p "$RUN_DIR/logs"
   while [ ! -f "$RUN_DIR/STOP" ]; do
     if [ -f "$RUN_DIR/PAUSE" ]; then
       _chain_wait_resume "$what$slot" || return 0
     fi
+    started=$(date +%s)
     if [ "$what" = train ]; then
       # shellcheck disable=SC2086  # TRAINER_ARGS is a list of extra flags
       CHAIN_SLOT="$slot" CUDA_VISIBLE_DEVICES="$dev" python scripts/training/werewolf_continuous/trainer.py \
@@ -273,14 +379,19 @@ _chain_slot() {  # what slot dev
       restarts=0
       continue
     fi
+    # Only a crash loop idles the GPU: a process that ran a while before failing (a rare
+    # error hours later) starts the count again.
+    if [ $(( $(date +%s) - started )) -ge "${CHAIN_HEALTHY_RUN:-1800}" ]; then
+      restarts=0
+    fi
     restarts=$((restarts + 1))
-    echo "[main] $what slot $slot exited with $rc (restart $restarts/3)"
+    echo "[main] $(date '+%F %T') $what slot $slot exited with $rc after $(( $(date +%s) - started )) s (restart $restarts/3)"
     if [ "$restarts" -ge 3 ]; then
       if ! _chain_holds; then
-        chain_notify gave_up "Werewolf RL $RUN_NAME: a $what process on $(hostname -s) (job $SLURM_JOB_ID, GPU slot $slot) crashed 3 times in a row (exit $rc); that GPU is idle until the job ends. Log: $log"
+        chain_notify gave_up "Werewolf RL $RUN_NAME: a $what process on $(hostname -s) (job $SLURM_JOB_ID, GPU slot $slot) crashed 3 times in a row, each soon after starting (exit $rc); that GPU is idle until the job ends. Log: $log"
         return "$rc"
       fi
-      chain_notify gave_up "Werewolf RL $RUN_NAME: a $what process on $(hostname -s) (job $SLURM_JOB_ID, GPU slot $slot) crashed 3 times in a row (exit $rc). The job keeps that GPU, idle, until its time limit; fix it and run start.sh $RUN_NAME to restart it at once. Log: $log"
+      chain_notify gave_up "Werewolf RL $RUN_NAME: a $what process on $(hostname -s) (job $SLURM_JOB_ID, GPU slot $slot) crashed 3 times in a row, each soon after starting (exit $rc). The job keeps that GPU, idle, until its time limit; fix it and run start.sh $RUN_NAME to restart it at once. Log: $log"
       _chain_wait_retry "$what$slot" "$what.py crashed 3 times in a row (exit $rc); log $log" || return 0
       restarts=0
       continue
@@ -350,7 +461,13 @@ chain_notify() {  # EVENT MESSAGE [--force]
 # now holds. RAN = seconds the previous job ran (0: this chain had no GPUs before).
 _chain_gpu_alert() {
   local ran="${1:-0}" hold="${2:-}" n model end held how status
+  local where
   n="$(chain_gpus)"
+  where="$(hostname -s)"
+  if [ "${SLURM_JOB_NUM_NODES:-1}" -gt 1 ]; then
+    n=$(( n * SLURM_JOB_NUM_NODES ))
+    where="${SLURM_JOB_NUM_NODES} nodes ${SLURM_JOB_NODELIST:-?}"
+  fi
   model="$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null | head -n 1 | sed 's/, / /')"
   CHAIN_GPU_MODEL="${model:-GPU}"
   end="$(squeue -h -j "$SLURM_JOB_ID" -o '%e' 2>/dev/null | head -n 1)"
@@ -375,7 +492,7 @@ _chain_gpu_alert() {
   status="working (${CHAIN_PY_INFO:-python ok})"
   [ -n "$hold" ] && status="IDLE, GPUs kept: $hold"
   _chain_is_gap && status="$status. Gap slot: GPUs beyond our chain targets are given back as soon as another user's job needs them"
-  chain_notify gpu "Werewolf RL ${RUN_NAME:-?}: got ${n}x ${model:-GPU} on $(hostname -s) (partition ${SLURM_JOB_PARTITION:-?}) - $CHAIN_ROLE job $SLURM_JOB_ID, $how, runs until $end. $status. The run now holds ${held:-?} GPUs." --force
+  chain_notify gpu "Werewolf RL ${RUN_NAME:-?}: got ${n}x ${model:-GPU} on $where (partition ${SLURM_JOB_PARTITION:-?}) - $CHAIN_ROLE job $SLURM_JOB_ID, $how, runs until $end. $status. The run now holds ${held:-?} GPUs." --force
 }
 
 _chain_env() {

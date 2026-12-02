@@ -58,7 +58,7 @@ def test_parse_chains_and_launch_files(tmp_path):
         kp.parse_chains("a:dgx")
     spec = make_spec(tmp_path)
     run = spec["run_dir"]
-    assert kp.read_launch(run)["chains"][1] == {"role": "v100", "partition": "dgx", "gpus": 8}
+    assert kp.read_launch(run)["chains"][1] == {"role": "v100", "partition": "dgx", "gpus": 8, "nodes": 1}
     assert kp.gap_roles(spec) == ["gap1"]                       # 4 job slots - 3 chains
     env = open(os.path.join(run, "launch.env")).read()
     assert "export CHAIN_OPTS_v100='--partition=dgx --gres=gpu:8 --cpus-per-task=32 --mem=384G --time-min=00:30:00'" in env
@@ -756,3 +756,17 @@ def test_depth_zero_never_queues_followups_and_requires_explicit_hole(tmp_path):
 
 
 
+
+
+def test_rare_crashes_after_long_runs_do_not_idle_the_gpu(tmp_path):
+    """3 crashes in a row idle a GPU only when each came soon after starting: a process that
+    ran CHAIN_HEALTHY_RUN seconds before failing (run1: an NFS error every ~6 h) starts the
+    count again."""
+    run, calls, env = _fake_cluster(
+        tmp_path, player='if [ $n -le 4 ]; then /bin/sleep 1.2; exit 2; fi; touch "$RUN_DIR/STOP"; exit 0')
+    env["CHAIN_HEALTHY_RUN"] = "1"
+    out = _run_chain_job(env, "v100")
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert (tmp_path / "runs").read_text().strip() == "5"       # 4 long runs that crashed, then STOP
+    assert "idle, GPUs kept" not in out.stdout and "[alert] gave_up" not in out.stdout
+    assert out.stdout.count("(restart 1/3)") == 4

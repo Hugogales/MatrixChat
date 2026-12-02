@@ -561,3 +561,64 @@ def test_notify_ntfy_push_without_phone(tmp_path, monkeypatch):
                                                              (200, '{"success": true}')))
     ok, detail = nt.send_text("crash!", dict(cfg, NOTIFY_FALLBACK="textbelt", NOTIFY_PHONE="5551234567"), "crash")
     assert ok and "fallback textbelt" in detail and calls[-1][1]["phone"] == "5551234567"
+
+
+def test_stale_nfs_handles_are_retried(tmp_path, monkeypatch):
+    """Files other nodes replace atomically (lease, heartbeats, weights/LATEST) can raise ESTALE
+    on NFS (run1's trainer crashed on it 3 times); every reader opens the path again."""
+    import builtins
+    import errno
+
+    from training.werewolf_rl import distributed as dist
+
+    monkeypatch.setattr(cont.time, "sleep", lambda s: None)
+    run = tmp_path / "run"
+    cont.ensure_run_dir(str(run))
+    (run / "weights" / "LATEST").write_text("7\n")
+    lease = run / "leader.json"
+    lease.write_text('{"owner": "w1"}')
+    real_open, fails = builtins.open, {"n": 0}
+
+    def flaky_open(path, *a, **k):  # the first 2 opens of a run file go stale
+        if str(path).startswith(str(run)) and fails["n"] < 2:
+            fails["n"] += 1
+            raise OSError(errno.ESTALE, "Stale file handle")
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr(builtins, "open", flaky_open)
+    assert dist._read_json(str(lease)) == {"owner": "w1"} and fails["n"] == 2
+    fails["n"] = 0
+    assert cont.latest_version(str(run)) == 7 and fails["n"] == 2
+    fails["n"] = 0
+    assert dist.file_mtime(str(lease)) == os.stat(lease).st_mtime and fails["n"] == 2
+    fails["n"] = 2
+    assert dist._read_json(str(run / "missing.json")) is None and dist.file_mtime(str(run / "missing")) is None
+    monkeypatch.setattr(builtins, "open", real_open)
+
+    calls = []
+
+    def gone():
+        calls.append(1)
+        raise FileNotFoundError(errno.ENOENT, "No such file")
+
+    with pytest.raises(FileNotFoundError):
+        cont.nfs_retry(gone)
+    assert len(calls) == 1                                          # only stale handles are retried
+
+    def always_stale():
+        calls.append(1)
+        raise OSError(errno.ESTALE, "Stale file handle")
+
+    calls.clear()
+    with pytest.raises(OSError):
+        cont.nfs_retry(always_stale)
+    assert len(calls) == 6
+    seq = iter([RuntimeError("PytorchStreamReader failed reading file: [Errno 116] Stale file handle"), None])
+
+    def torch_like():
+        exc = next(seq)
+        if exc:
+            raise exc
+        return 5
+
+    assert cont.nfs_retry(torch_like) == 5

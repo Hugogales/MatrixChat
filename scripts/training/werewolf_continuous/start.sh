@@ -60,6 +60,13 @@ cd "$REPO"
 RUN_NAME="${RUN_NAME:-${1:-run1}}"
 RUN_DIR="${RUN_DIR:-$REPO/checkpoints/werewolf_rl/continuous/$RUN_NAME}"
 case "$RUN_DIR" in /*) ;; *) RUN_DIR="$REPO/$RUN_DIR" ;; esac
+# A run's preset (runs/<RUN_NAME>.env) fills in its settings; variables you set yourself win.
+PRESET="${PRESET:-$REPO/scripts/training/werewolf_continuous/runs/$RUN_NAME.env}"
+if [ -f "$PRESET" ]; then
+  echo "Using preset $PRESET"
+  # shellcheck disable=SC1090
+  source "$PRESET"
+fi
 
 CHECKPOINT_DIR="${CHECKPOINT_DIR:-checkpoints/checkpoint}"
 HYPERPARAMETERS="${HYPERPARAMETERS:-hyperparameters/adaptcleanv3_cand_00003.json}"
@@ -106,6 +113,7 @@ rm -f "$RUN_DIR"/chain/gap[0-9]*.json
 touch "$RUN_DIR/chain/retry"
 
 gap_opt=()
+[ -n "${GAP_SLOTS:-}" ] && gap_opt=(--gap_slots "$GAP_SLOTS")
 [ -z "$GAP_PARTITIONS" ] && gap_opt=(--gap_slots 0)
 env_opts=(--env "CHECKPOINT_DIR=$CHECKPOINT_DIR" --env "HYPERPARAMETERS=$HYPERPARAMETERS"
           --env "MODEL_PATH=$MODEL_PATH" --env "TRAINER_ARGS=$TRAINER_ARGS" --env "PLAYER_ARGS=$PLAYER_ARGS"
@@ -113,13 +121,16 @@ env_opts=(--env "CHECKPOINT_DIR=$CHECKPOINT_DIR" --env "HYPERPARAMETERS=$HYPERPA
           --env "HOLD_ON_FAILURE=$HOLD_ON_FAILURE")
 [ -n "${TRAIN_GPUS:-}" ] && env_opts+=(--env "TRAIN_GPUS=$TRAIN_GPUS")
 while IFS='=' read -r k v; do env_opts+=(--env "$k=$v"); done < <(env | grep -E '^TRAIN_GPUS_[A-Za-z0-9]+=' || true)
+for k in DAILY_REPORT_ROLE DAILY_REPORT_LEAD SUCCESSOR_LEAD SUCCESSOR_POLL CHAIN_HEALTHY_RUN GROW_POLL; do
+  [ -n "${!k:-}" ] && env_opts+=(--env "$k=${!k}")
+done
 python -m training.werewolf_rl.keeper write-launch --run_dir "$RUN_DIR" --run_name "$RUN_NAME" --repo "$REPO" \
   --chains "$CHAINS" --depth "$CHAIN_DEPTH" --gap_partitions "${GAP_PARTITIONS:-dgx}" "${gap_opt[@]}" \
   --cpus_per_gpu "$CPUS_PER_GPU" --mem_per_gpu_gb "$MEM_PER_GPU_GB" --extra_sbatch "$EXTRA_SBATCH" \
   --report_minutes "$REPORT_MINUTES" --time_min "$TIME_MIN" --extra_partitions "$EXTRA_GPU_PARTITIONS" "${env_opts[@]}"
 
 # Queue whatever is missing now (chains with their follow-ups, a gap job) instead of waiting for cron.
-python -m training.werewolf_rl.keeper tick --run_dir "$RUN_DIR"
+python -m training.werewolf_rl.keeper tick --run_dir "$RUN_DIR" --start
 if [ "$KEEPER" = 1 ]; then
   python -m training.werewolf_rl.keeper install-cron --run_dir "$RUN_DIR"
 fi

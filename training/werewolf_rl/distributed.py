@@ -73,11 +73,16 @@ def train_paths(run_dir):
 
 
 def _read_json(path):
+    """JSON of ``path``, or None while it is missing or half-written. Other nodes replace these
+    files atomically all the time, so a stale NFS handle is retried (cont.nfs_retry)."""
     try:
-        with open(path) as f:
-            return json.load(f)
+        return cont.load_json(path)
     except (FileNotFoundError, ValueError):
         return None
+
+
+def _torch_load(*args, **kwargs):
+    return cont.nfs_retry(torch.load, *args, **kwargs)
 
 
 _PROBE = {"t": 0.0, "now": None}
@@ -105,9 +110,12 @@ def server_now(run_dir):
 
 def file_mtime(path):
     """mtime of ``path`` as the file server sees it now (open + fstat revalidates NFS attributes)."""
-    try:
+    def stat():
         with open(path) as f:
             return os.fstat(f.fileno()).st_mtime
+
+    try:
+        return cont.nfs_retry(stat)
     except FileNotFoundError:
         return None
 
@@ -324,7 +332,7 @@ class TrainerWorker:
         if spec["kind"] == "v" and spec["version"] == 0:
             state = self.sft_state
         else:
-            state = torch.load(path, map_location="cpu")
+            state = _torch_load(path, map_location="cpu")
         with torch.no_grad():
             for n, t in state.items():
                 self.params[n].data.copy_(t.to(self.params[n].device, self.params[n].dtype))
@@ -341,7 +349,7 @@ class TrainerWorker:
         key = (step, i)
         if key not in self.games:
             paths = _read_json(os.path.join(self.step_dir(step), "games.json"))
-            result = torch.load(paths[i], map_location="cpu", weights_only=False)
+            result = _torch_load(paths[i], map_location="cpu", weights_only=False)
             exempt = exempt_token_ids(self.tokenizer, result["names"])
             self.games[key] = prepare_game(result, exempt, self.reward_cfg, self.max_agents,
                                            self.args.num_players, tokenizer=self.tokenizer).to(self.device)
@@ -410,7 +418,7 @@ class TrainerWorker:
 
     def _prep(self, step, i):
         if (step, i) not in self.preps:
-            self.preps[(step, i)] = torch.load(os.path.join(self.step_dir(step), f"prep_{i}.pt"),
+            self.preps[(step, i)] = _torch_load(os.path.join(self.step_dir(step), f"prep_{i}.pt"),
                                                map_location="cpu", weights_only=False)
         return self.preps[(step, i)]
 
@@ -431,7 +439,7 @@ class TrainerWorker:
                 tg = time.time()
                 g = self.game(step, i)
                 prep = self._prep(step, i)
-                adv = torch.load(os.path.join(self.step_dir(step), f"adv_{i}.pt"), map_location="cpu")
+                adv = _torch_load(os.path.join(self.step_dir(step), f"adv_{i}.pt"), map_location="cpu")
                 self.timing["games"] += time.time() - tg
                 dev = lambda d: None if d is None else {k: v.to(self.device) for k, v in d.items()}  # noqa: E731
                 with self.autocast():
@@ -552,7 +560,8 @@ class Leader:
     def resume(self):
         found = sorted(glob.glob(os.path.join(self.learner_dir, "step_*", "rl_state.pt")))
         if found:
-            self.step, self.version = load_rl_state(found[-1], self.w.model, self.critic, self.ema, self.optimizer)
+            self.step, self.version = cont.nfs_retry(
+                load_rl_state, found[-1], self.w.model, self.critic, self.ema, self.optimizer)
             self.log(f"[leader] {self.w.wid} resumed from {os.path.dirname(found[-1])} "
                      f"(step {self.step}, v{self.version})")
         else:
@@ -723,7 +732,7 @@ class Leader:
         n = len(paths)
 
         # Leader-side view of every game (CPU), for advantages, counts and logging.
-        results = [torch.load(p, map_location="cpu", weights_only=False) for p in paths]
+        results = [_torch_load(p, map_location="cpu", weights_only=False) for p in paths]
         games = [prepare_game(r, exempt_token_ids(w.tokenizer, r["names"]), w.reward_cfg, w.max_agents,
                               args.num_players, tokenizer=w.tokenizer) for r in results]
 
@@ -735,7 +744,7 @@ class Leader:
         plan = self._plan(workers, n)
         tasks = [self._new_task(step, "prep", gs, wid, weights) for wid, gs in plan.items() if gs]
         _, reassigned = self._run_tasks(step, tasks)
-        preps = [torch.load(os.path.join(sdir, f"prep_{i}.pt"), map_location="cpu", weights_only=False)
+        preps = [_torch_load(os.path.join(sdir, f"prep_{i}.pt"), map_location="cpu", weights_only=False)
                  for i in range(n)]
         phases["prep"], mark = time.time() - mark, time.time()
 
@@ -784,7 +793,7 @@ class Leader:
             self.optimizer.zero_grad(set_to_none=True)
             totals = {}
             for task in done:
-                res = torch.load(os.path.join(sdir, f"grad_{task['tid']}.pt"), map_location="cpu")
+                res = _torch_load(os.path.join(sdir, f"grad_{task['tid']}.pt"), map_location="cpu")
                 for name, grad in res["grads"].items():
                     p = w.params[name]
                     g_dev = grad.to(p.device, p.dtype)

@@ -2,6 +2,8 @@
 
     python -m training.werewolf_rl.report status --run_dir RUN           # what status.sh prints
     python -m training.werewolf_rl.report hourly --run_dir RUN [--send]  # the hourly ntfy report
+    python -m training.werewolf_rl.report daily --run_dir RUN [--send] [--if_due] [--hours H]
+                                                                          # the daily run report (run_report.py)
 
 ``snapshot`` gathers everything into one dict:
 
@@ -295,7 +297,7 @@ def snapshot(run_dir, slurm=None, now=None, spec=None):
 
     ncfg = nt.load_config()
     return {
-        "run": spec["run_name"], "now": now, "stop": cont.stop_requested(run_dir),
+        "run": spec["run_name"], "run_dir": run_dir, "now": now, "stop": cont.stop_requested(run_dir),
         "pause": cont.pause_requested(run_dir),
         "rules": {"players": config.get("num_players"), "wolves": config.get("num_werewolves"), "rule": rule},
         "held": held, "target": target, "working": sum(r["state"] in WORKING | {"holding"} for r in rows),
@@ -462,7 +464,8 @@ def format_status(s):
 
 
 def format_report(s):
-    """The hourly phone report: one block per chain, one line per working GPU."""
+    """The hourly phone report: GPUs held, one line per job (its GPUs' states), then the last hour's
+    training, games and conversation (run_report.hourly_block)."""
     t, g = s["training"], s["games"]
     when = time.strftime("%H:%M", time.localtime(s["now"]))
     flags = (" STOPPED" if s["stop"] else "") + (" PAUSED" if s["pause"] else "")
@@ -477,42 +480,27 @@ def format_report(s):
         line += (f"; last {g['recent']}: Village {100 * g['village_win_rate']:.0f}%, "
                  f"{g['mean_days']:.1f} days, {g['mean_minutes']:.0f} min")
     out.append(line)
-    if t.get("last"):
-        x = t["last"]
-        m_bits = []
-        if x.get("kl_ref") is not None:
-            m_bits.append(f"kl={x['kl_ref']:.3f}")
-        sv = x.get("s_vote") or {}
-        if sv:
-            m_bits.append("sv=" + "/".join(f"{sv[r]:+.2f}" if r in sv else "-" for r in ("Villager", "Seer", "Werewolf")))
-        if x.get("disc_cols_per_day") is not None:
-            m_bits.append(f"{x['disc_cols_per_day']:.0f}c/d")
-        lang = x.get("language") or {}
-        for k, lbl in (("overlap_rate", "ovl"), ("silence_fraction", "sil"), ("interruption_rate", "int"),
-                       ("mean_utterance_words", "uw"), ("speaking_gini", "gini")):
-            if lang.get(k) is not None:
-                m_bits.append(f"{lbl}={lang[k]:.2f}" if k != "mean_utterance_words" else f"{lbl}={lang[k]:.1f}")
-        if lang.get("out_of_band"):
-            m_bits.append("OOB:" + ",".join(lang["out_of_band"]))
-        if m_bits:
-            out.append("Metrics: " + " ".join(m_bits))
     for c in s["chains"]:
-        target = f"{c['target']}x{kind_of(c['partition'])}" if not c["gap"] else "gap"
+        target = f"{c['target']}x{kind_of(c['partition'])}" if not c["gap"] else "spare"
         if not c["running"]:
             out.append(f"{c['role']} {target}: " + (_waiting_text(c["next"], s["now"], with_user=False) if c["next"]
                                                      else "no jobs"))
             continue
         for j in c["running"]:
             rows = j["rows"]
-            label = f"extra {j['gpus']}x{j['kind']}, given back when needed" if j.get("extra") else target
-            head = f"{c['role']} {label} {j['node']} ({dur(j['time_left'])} left)"
-            if rows and len({(r["state"], r["detail"]) for r in rows}) == 1 and rows[0]["state"] in (
-                    "IDLE", "paused", "starting"):
-                out.append(f"{head}: all {len(rows)} {rows[0]['state']} - {rows[0]['detail']}")
-                continue
-            out.append(head)
+            label = f"spare {j['gpus']}x{j['kind']}" if c["gap"] else target
+            counts = {}
             for r in rows:
-                out.append(f" g{r['slot']} {r['what']} {r['state']}: {r['detail']}")
+                key = f"{r['state']}" if r["state"] not in ("IDLE", "paused", "down") else f"{r['state']} ({short(r['detail'], 40)})"
+                counts[key] = counts.get(key, 0) + 1
+            out.append(f"{c['role']} {label} {j['node']} ({dur(j['time_left'])} left): "
+                       + ", ".join(f"{n} {k}" for k, n in sorted(counts.items(), key=lambda kv: -kv[1])))
+    try:
+        from . import run_report
+
+        out += run_report.hourly_block(s["run_dir"], s["now"])
+    except Exception as exc:  # noqa: BLE001 - the GPU part still goes out
+        out.append(f"(training details unavailable: {exc})")
     return "\n".join(out)[:cont_max()]
 
 
@@ -549,10 +537,31 @@ def main(argv=None):
     hr = sub.add_parser("hourly", help="Print (and with --send, send) the hourly ntfy GPU report.")
     hr.add_argument("--run_dir", required=True)
     hr.add_argument("--send", action="store_true")
+    dl = sub.add_parser("daily", help="Print (and with --send, send) the daily run report (3 messages).")
+    dl.add_argument("--run_dir", required=True)
+    dl.add_argument("--send", action="store_true")
+    dl.add_argument("--if_due", action="store_true", help="Only if the last daily report is over 25 h old.")
+    dl.add_argument("--hours", type=float, default=None,
+                    help="Report the last H hours instead of the time since the last daily report (not recorded).")
     a = ap.parse_args(argv)
     run_dir = os.path.abspath(a.run_dir)
     if not os.path.isfile(kp.paths(run_dir)["json"]):
         raise SystemExit(f"{run_dir} has no launch.json: start the run with start.sh")
+    if a.cmd == "daily":
+        from . import run_report
+
+        now = time.time()
+        if a.if_due and not run_report.due(run_dir, now):
+            print("[daily] not due")
+            return
+        send = None
+        if a.send:
+            from .notify import notify as send
+        msgs = run_report.send_daily(run_dir, now, a.hours, send=send)
+        for title, body in msgs:
+            print(f"== {title}\n{body}\n")
+        print(f"[daily] {'sent' if a.send else 'printed'} {len(msgs)} message(s)")
+        return
     s = snapshot(run_dir)
     if a.cmd == "status":
         print(format_status(s))

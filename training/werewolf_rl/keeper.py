@@ -69,6 +69,9 @@ DEFAULTS = {
     "cpus_per_gpu": 4,
     "mem_per_gpu_gb": 48,
     "exclude_nodes": [],
+    # A spare (extra) job trains instead of playing when this many fresh games wait in the pool
+    # (the trainers are the bottleneck); otherwise it plays.
+    "spare_train_backlog": 32,
 }
 WAITING = ("Resources", "Priority", "None")
 # Work per GPU, relative to a V100: orders extra holes on different partitions (each gap
@@ -90,31 +93,42 @@ def paths(run_dir):
 
 
 def parse_chains(text):
-    """``"h100:dgxh100:4 v100:dgx:8"`` -> ``[{"role", "partition", "gpus"}, ...]``."""
+    """``"h100:dgxh100:4 players:dgx:8x2"`` -> ``[{"role", "partition", "gpus", "nodes"}, ...]``.
+
+    ``GPUS`` is the GPU count on one node; ``PERxNODES`` (e.g. ``8x2``) asks for NODES whole
+    nodes with PER GPUs each in one job (``gpus`` is then the total, PER x NODES)."""
     chains = []
     for item in text.replace(",", " ").split():
         try:
-            role, partition, gpus = item.split(":")
-            gpus = int(gpus)
+            role, partition, size = item.split(":")
+            per, _, nodes = size.partition("x")
+            per, nodes = int(per), int(nodes or 1)
+            gpus = per * nodes
         except ValueError:
-            raise ValueError(f"bad chain {item!r}: want role:partition:gpus") from None
+            raise ValueError(f"bad chain {item!r}: want role:partition:gpus or role:partition:PERxNODES") from None
+        if nodes < 1:
+            raise ValueError(f"chain {role}: needs at least 1 node")
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", role) or role.startswith(("gap", "extra")):
             raise ValueError(f"bad chain role {role!r}: letters/digits, not gap*/extra*")
         if gpus < 1:
             raise ValueError(f"chain {role}: needs at least 1 GPU")
-        chains.append({"role": role, "partition": partition, "gpus": gpus})
+        chains.append({"role": role, "partition": partition, "gpus": gpus, "nodes": nodes})
     if len({c["role"] for c in chains}) != len(chains):
         raise ValueError("chain roles must be unique")
     return chains
 
 
-def sbatch_opts(spec, partition, gpus):
-    """Resource options for a ``gpus``-GPU job (per-GPU CPUs and memory from ``spec``)."""
+def sbatch_opts(spec, partition, gpus, nodes=1):
+    """Resource options for a ``gpus``-GPU job (per-GPU CPUs and memory from ``spec``). With
+    ``nodes`` > 1 the GPUs are split evenly over that many nodes (one task per node; GPUs,
+    CPUs and memory are then per node)."""
     # --time-min: if an older job's reservation keeps the whole node free for later, Slurm may start
     # this job now with its time limit cut down to time_min, instead of leaving the GPUs empty.
     excl = spec.get("exclude_nodes") or []
-    return [f"--partition={partition}", f"--gres=gpu:{gpus}", f"--cpus-per-task={gpus * spec['cpus_per_gpu']}",
-            f"--mem={gpus * spec['mem_per_gpu_gb']}G",
+    per = gpus // max(nodes, 1)
+    multi = [f"--nodes={nodes}", "--ntasks-per-node=1"] if nodes > 1 else []
+    return [f"--partition={partition}", *multi, f"--gres=gpu:{per}", f"--cpus-per-task={per * spec['cpus_per_gpu']}",
+            f"--mem={per * spec['mem_per_gpu_gb']}G",
             *([f"--exclude={','.join(excl)}"] if excl else []),
             *([f"--time-min={spec['time_min']}"] if spec.get("time_min") else []),
             *shlex.split(spec.get("extra_sbatch", ""))]
@@ -152,7 +166,7 @@ def write_launch(run_dir, spec):
            "CHAIN_EXTRA_OPTS": spec.get("extra_sbatch", ""), "CHAIN_TIME_MIN": spec.get("time_min") or "",
            "EXTRA_GPU_PARTITIONS": ",".join(spec.get("extra_partitions") or [])}
     for c in spec["chains"]:
-        env[f"CHAIN_OPTS_{c['role']}"] = " ".join(sbatch_opts(spec, c["partition"], c["gpus"]))
+        env[f"CHAIN_OPTS_{c['role']}"] = " ".join(sbatch_opts(spec, c["partition"], c["gpus"], c.get("nodes", 1)))
     env.update(spec.get("env", {}))
     lines = ["# Written by start.sh (training/werewolf_rl/keeper.py write-launch). Every chain job",
              "# reads this when it starts (chain.sh), so changes reach jobs already queued.",
@@ -194,14 +208,16 @@ class Slurm:
         self.user = user or cont.me()
 
     def jobs(self, prefix):
-        out = cont._run(["squeue", "-h", "-u", self.user, "-o", "%i|%j|%T|%P|%b|%N|%r|%E|%M|%L"])
+        out = cont._run(["squeue", "-h", "-u", self.user, "-o", "%i|%j|%T|%P|%b|%N|%r|%E|%M|%L|%D"])
         jobs = []
         for line in out.splitlines():
             parts = line.split("|")
-            if len(parts) != 10 or not parts[1].startswith(prefix):
+            if len(parts) != 11 or not parts[1].startswith(prefix):
                 continue
-            jid, name, state, part, tres, node, reason, dep, elapsed, left = parts
-            jobs.append({"id": jid, "name": name, "state": state, "partition": part, "gpus": _gpus_of(tres),
+            jid, name, state, part, tres, node, reason, dep, elapsed, left, nnodes = parts
+            nnodes = int(nnodes) if nnodes.isdigit() else 1  # %b is per node: a 2-node 8-GPU job holds 16
+            jobs.append({"id": jid, "name": name, "state": state, "partition": part,
+                         "gpus": _gpus_of(tres) * nnodes, "nodes": nnodes,
                          "node": node, "reason": reason, "dependency": "" if dep == "(null)" else dep,
                          "elapsed": cont.parse_slurm_duration(elapsed), "time_left": cont.parse_slurm_duration(left)})
         return jobs
@@ -484,8 +500,12 @@ def holes(spec, nodes, limit, short=None, backoff=None, now=0.0, own=None, parts
     return cands
 
 
-def plan(spec, roles, nodes, state, now, stopped=(), requests=None):
+def plan(spec, roles, nodes, state, now, stopped=(), requests=None, start=False):
     """This tick's maintenance actions (no I/O).
+
+    ``start``: an explicit start (start.sh) queues a chain that has no job at all even when no
+    free hole fits it now (it then waits in line); periodic ticks in no-queue mode only submit
+    into free holes.
 
     Returns ``(queue, cancel, fill)``: ``queue`` = ``[(role, after_job_or_None, count)]``
     chain jobs to add, ``cancel`` = ``[(role, why)]`` gap chains to end, and
@@ -499,10 +519,12 @@ def plan(spec, roles, nodes, state, now, stopped=(), requests=None):
         js = roles.get(c["role"], [])
         need = 1 + spec["depth"] - len(js)
         if need > 0:
-            if spec["depth"] <= 0:
-                # No-queue mode: only submit the main job when an explicit free hole fits it now.
-                cands = holes(spec, nodes, c["gpus"], parts=[c["partition"]])
-                if not any(n >= c["gpus"] for _, _, n in cands):
+            if spec["depth"] <= 0 and not (start and not js):
+                # No-queue mode: only submit the main job when an explicit free hole fits it now
+                # (a multi-node chain needs that many nodes with its per-node GPUs free).
+                per = c["gpus"] // c.get("nodes", 1)
+                cands = holes(spec, nodes, per, parts=[c["partition"]])
+                if sum(n >= per for _, _, n in cands) < c.get("nodes", 1):
                     continue
             queue.append((c["role"], js[-1]["id"] if js else None, need))
 
@@ -531,7 +553,8 @@ def plan(spec, roles, nodes, state, now, stopped=(), requests=None):
             end(g, f"giving back extra GPUs: {why}")
         elif capped:
             end(g, f"chain job {capped[0]['id']} is blocked by the per-user job limit")
-        elif extra and state.get("gap_train", {}).get(g, 0) > 0 and total_short <= 0:
+        elif (extra and state.get("gap_train", {}).get(g, 0) > 0 and total_short <= 0
+              and g not in state.get("gap_spare", {})):
             end(g, "the chains hold their target: its stand-in trainers are not needed (re-placed as players)")
         elif extra:
             continue  # extra GPUs beyond the targets: kept until someone else needs them
@@ -552,7 +575,8 @@ def plan(spec, roles, nodes, state, now, stopped=(), requests=None):
             alone = min(free["gpus"], free["cpus"] // spec["cpus_per_gpu"])
             together = min(free["gpus"] + rj["gpus"], (free["cpus"] + rj["gpus"] * spec["cpus_per_gpu"])
                            // spec["cpus_per_gpu"])
-            if alone < j["gpus"] <= together:
+            need = j["gpus"] // max(j.get("nodes", 1), 1)
+            if alone < need <= together:
                 end(g, f"chain job {j['id']} needs the GPUs on {rj['node']}")
     # Gap jobs that have waited too long; bigger holes for running ones.
     seen = set()
@@ -599,6 +623,9 @@ def plan(spec, roles, nodes, state, now, stopped=(), requests=None):
     gap_train = state.setdefault("gap_train", {})
     for g in [g for g in gap_train if g not in live_gaps or g in {r for r, _ in cancel}]:
         del gap_train[g]
+    gap_spare = state.setdefault("gap_spare", {})
+    for g in [g for g in gap_spare if g not in live_gaps or g in {r for r, _ in cancel}]:
+        del gap_spare[g]
 
     cancelled = {r for r, _ in cancel}
     extras_ok = total_short <= 0 and spec.get("extra_partitions") and not any(
@@ -636,7 +663,8 @@ def submit_chain_jobs(spec, slurm, role, after, count, log):
     c = next(c for c in spec["chains"] if c["role"] == role)
     ids = []
     for _ in range(count):
-        argv = [*sbatch_opts(spec, c["partition"], c["gpus"]), f"--job-name={job_name(spec, role)}", "--export=ALL"]
+        argv = [*sbatch_opts(spec, c["partition"], c["gpus"], c.get("nodes", 1)), f"--job-name={job_name(spec, role)}",
+                "--export=ALL"]
         if after:
             argv.append(f"--dependency=afterany:{after}")
         argv.append(spec["sbatch"])
@@ -649,7 +677,16 @@ def submit_chain_jobs(spec, slurm, role, after, count, log):
     return ids
 
 
-def tick(run_dir, slurm=None, now=None, dry_run=False, log=print, wait=True):
+def spare_role(run_dir, spec):
+    """``"train"`` when the trainers are the bottleneck (fresh games piling up in the pool), else
+    ``"play"`` (the trainers wait for games). Decided when a spare job starts."""
+    if spec.get("spare_train_backlog", 0) <= 0:
+        return "play"
+    latest = cont.latest_version(run_dir)
+    return "train" if cont.fresh_count(run_dir, latest - 1) >= spec["spare_train_backlog"] else "play"
+
+
+def tick(run_dir, slurm=None, now=None, dry_run=False, log=print, wait=True, start=False):
     """One keeper pass. Returns a summary dict (also stored in RUN/keeper/state.json)."""
     spec = read_launch(run_dir)
     slurm = slurm or Slurm()
@@ -679,7 +716,8 @@ def tick(run_dir, slurm=None, now=None, dry_run=False, log=print, wait=True):
         if hasattr(slurm, "waiting_requests"):
             for part in node_parts:
                 requests += [r for r in slurm.waiting_requests(part) if r["job"] not in {x["job"] for x in requests}]
-        queue, cancel, fill = plan(spec, roles, nodes, state, now, stopped_chains(run_dir, spec), requests)
+        queue, cancel, fill = plan(spec, roles, nodes, state, now, stopped_chains(run_dir, spec), requests,
+                                   start=start)
         # A gap job beyond our minimum must not renew itself: its queued follow-up would be first in
         # line for these GPUs at the 24 h handover, ahead of other users. The keeper re-places it.
         for g in gap_roles(spec):
@@ -784,11 +822,17 @@ def tick(run_dir, slurm=None, now=None, dry_run=False, log=print, wait=True):
                     act(f"{g}: {n} GPU(s) on {part} ({node}) would not start now"
                         f"{'' if start is None else ' (predicted ' + time.strftime('%F %T', time.localtime(start)) + ')'}")
                     continue
-                ntrain = 0 if mode == "extra" else gap_trainers(spec, roles, part, n)
+                spare = None
+                if mode == "extra":
+                    spare = spare_role(run_dir, spec)
+                    ntrain = n if spare == "train" else 0
+                else:
+                    ntrain = gap_trainers(spec, roles, part, n)
                 cap_note = f", capped at {cap_minutes}m for scheduled job" if cap_minutes is not None else ""
                 act(f"{g}: start a {n}-GPU job on {part} (hole on {node}, {ntrain} train, {n - ntrain} play{cap_note}); "
                     + (f"chains lack {limit} GPUs" if mode != "extra" else
-                       "extra GPUs, given back when another user needs them"))
+                       "extra GPUs, given back when another user needs them; spare "
+                       + ("trains: fresh games are piling up" if spare == "train" else "plays: the trainers keep up")))
                 if not dry_run:
                     env = job_env(spec, g)
                     env["JOB_TRAIN_GPUS"] = str(ntrain)
@@ -797,6 +841,8 @@ def tick(run_dir, slurm=None, now=None, dry_run=False, log=print, wait=True):
                                    "--export=ALL", spec["sbatch"]]
                     jid = slurm.submit(submit_argv, env)
                     state.setdefault("gap_train", {})[g] = ntrain
+                    if spare:
+                        state.setdefault("gap_spare", {})[g] = spare
                     act(f"{g}: submitted job {jid}")
                 nodes.get(part, {}).get(node, {}).update(gpus=0)
                 if mode != "extra":  # extra GPUs: every gap slot may take up to gap_max_gpus
@@ -933,6 +979,8 @@ def main(argv=None):
     t = sub.add_parser("tick", help="One keeper pass (cron runs this every 5 minutes).")
     t.add_argument("--run_dir", required=True)
     t.add_argument("--dry_run", action="store_true")
+    t.add_argument("--start", action="store_true",
+                   help="An explicit start (start.sh): also queue a chain that has no job, even without a free hole.")
     w = sub.add_parser("write-launch", help="Write RUN/launch.json and RUN/launch.env (start.sh).")
     w.add_argument("--run_dir", required=True)
     w.add_argument("--run_name", required=True)
@@ -977,12 +1025,13 @@ def main(argv=None):
             "cpus_per_gpu": a.cpus_per_gpu, "mem_per_gpu_gb": a.mem_per_gpu_gb, "extra_sbatch": a.extra_sbatch,
             "report_minutes": a.report_minutes, "time_min": a.time_min, "extra_partitions": a.extra_partitions,
             "env": env})
-        print(f"chains: {', '.join(f'{c['role']}={c['gpus']}x{c['partition']}' for c in spec['chains'])}; "
+        print(f"chains: {', '.join(f'{c['role']}={c['gpus']}x{c['partition']}' + (f' ({c['nodes']} nodes)' if c.get('nodes', 1) > 1 else '') for c in spec['chains'])}; "
               f"depth {spec['depth']}; job cap {spec['job_cap']}; gap slots {len(gap_roles(spec))} "
               f"on {','.join(spec['gap_partitions'])}")
     elif a.cmd == "tick":
         stamp = time.strftime("%F %T")
-        summary = locked_tick(run_dir, dry_run=a.dry_run, log=lambda m: print(f"[{stamp}] {m}", flush=True))
+        summary = locked_tick(run_dir, dry_run=a.dry_run, start=a.start,
+                              log=lambda m: print(f"[{stamp}] {m}", flush=True))
         if not summary["actions"]:
             print(f"[{stamp}] nothing to do", flush=True)
     elif a.cmd in ("install-cron", "uninstall-cron"):

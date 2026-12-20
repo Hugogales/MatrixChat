@@ -133,6 +133,82 @@ function Wait-Window([string]$Pattern, [int]$Seconds, [string]$Exclude = "^$") {
     return $null
 }
 
+# GlobalProtect's own top-level windows: those of the PanGPA process (any title) or titled
+# "GlobalProtect...". Visible ones first. The app can own several (some hidden), so the
+# Connect search looks in all of them.
+function Get-GpWindows {
+    $ids = @(Get-Process -Name "PanGPA" -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+    $found = @()
+    foreach ($w in $AE::RootElement.FindAll($TS::Children, [System.Windows.Automation.Condition]::TrueCondition)) {
+        try {
+            if ($ids -contains $w.Current.ProcessId -or $w.Current.Name -match "^GlobalProtect") { $found += $w }
+        } catch {}
+    }
+    return @($found | Sort-Object {
+        try { if ($_.Current.IsOffscreen -or $_.Current.BoundingRectangle.Width -le 0) { 1 } else { 0 } } catch { 1 }
+    })
+}
+
+# The "Connect" control in any GlobalProtect window, waiting up to $Seconds for the panel to draw.
+# Any control type counts (a button first); on-screen matches before off-screen ones.
+# Returns @{ Window; Element } or $null.
+function Find-GpConnect([int]$Seconds) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    do {
+        $fallback = $null
+        foreach ($w in (Get-GpWindows)) {
+            try { $all = $w.FindAll($TS::Descendants, [System.Windows.Automation.Condition]::TrueCondition) } catch { continue }
+            $onscreen = $null
+            foreach ($e in $all) {
+                try {
+                    $c = $e.Current
+                    if ($c.Name -notmatch '^\s*Connect\s*$') { continue }
+                    $visible = (-not $c.IsOffscreen) -and $c.BoundingRectangle.Width -gt 0
+                    if ($visible -and $c.ControlType -eq $CT::Button) { return @{ Window = $w; Element = $e } }
+                    if ($visible -and $null -eq $onscreen) { $onscreen = $e }
+                    if ($null -eq $fallback) { $fallback = @{ Window = $w; Element = $e } }
+                } catch {}
+            }
+            if ($null -ne $onscreen) { return @{ Window = $w; Element = $onscreen } }
+        }
+        if ($null -ne $fallback -and (Get-Date) -ge $deadline.AddSeconds(-5)) { return $fallback }
+        Start-Sleep -Seconds 1
+    } while ((Get-Date) -lt $deadline)
+    return $fallback
+}
+
+# Every element of GlobalProtect's windows (type, name, id, class, position) into LOG_DIR, so a
+# failed step shows what Windows sees in the app.
+function Add-UiNode($Walker, $El, [int]$Depth, $Lines) {
+    if ($Depth -gt 25 -or $Lines.Count -gt 4000) { return }
+    try {
+        $c = $El.Current
+        $r = $c.BoundingRectangle
+        $Lines.Add(("{0}{1} name='{2}' id='{3}' class='{4}' rect={5:0},{6:0} {7:0}x{8:0} offscreen={9} enabled={10}" -f
+            (" " * (2 * $Depth)), $c.ControlType.ProgrammaticName, $c.Name, $c.AutomationId, $c.ClassName,
+            $r.X, $r.Y, $r.Width, $r.Height, $c.IsOffscreen, $c.IsEnabled))
+    } catch { $Lines.Add((" " * (2 * $Depth)) + "(unreadable element)") }
+    try { $child = $Walker.GetFirstChild($El) } catch { $child = $null }
+    while ($null -ne $child) {
+        Add-UiNode $Walker $child ($Depth + 1) $Lines
+        try { $child = $Walker.GetNextSibling($child) } catch { $child = $null }
+    }
+}
+
+function Save-UiTree([string]$Step) {
+    try {
+        $lines = New-Object System.Collections.Generic.List[string]
+        $walker = [System.Windows.Automation.TreeWalker]::RawViewWalker
+        $wins = @(Get-GpWindows)
+        $lines.Add(("{0} GlobalProtect window(s); PanGPA process ids: {1}" -f $wins.Count,
+            ((@(Get-Process -Name "PanGPA" -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })) -join ", ")))
+        foreach ($w in $wins) { $lines.Add(""); Add-UiNode $walker $w 0 $lines }
+        $path = Join-Path $LogDir ("{0}_{1}.txt" -f (Get-Date -Format "yyyyMMdd_HHmmss"), $Step)
+        Set-Content -LiteralPath $path -Value $lines
+        Write-Log "UI tree: $path"
+    } catch { Write-Log "UI tree failed: $_" }
+}
+
 function Find-Descendant($Parent, $ControlType, [string]$NamePattern = "") {
     if ($null -eq $Parent) { return $null }
     $cond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $ControlType)
@@ -164,19 +240,35 @@ function Wait-Rosie([int]$Seconds) {
 function Connect-GlobalProtect {
     Write-Log "VPN: starting GlobalProtect"
     Start-Process -FilePath $GpShortcut
-    $gp = Wait-Window "^GlobalProtect$" 45
-    if ($null -eq $gp) { Write-Log "VPN: no GlobalProtect window"; Save-Screenshot "gp_window"; return $false }
-    try { [void][WRNative]::SetForegroundWindow([IntPtr]$gp.Current.NativeWindowHandle) } catch {}
-    $btn = Find-Descendant $gp $CT::Button "^Connect$"
-    if ($null -eq $btn) {
+    $hit = Find-GpConnect 45
+    if ($null -eq $hit) {
         if (Test-Rosie) { Write-Log "VPN: already connected"; return $true }
-        Write-Log "VPN: no Connect button"; Save-Screenshot "gp_connect"; return $false
+        $wins = @(Get-GpWindows)
+        $names = ($wins | ForEach-Object { try { "'" + $_.Current.Name + "'" } catch { "?" } }) -join ", "
+        Write-Log ("VPN: no Connect control in {0} GlobalProtect window(s) [{1}]" -f $wins.Count, $names)
+        Save-Screenshot "gp_connect"
+        Save-UiTree "gp_tree"
+        return $false
     }
-    try { $btn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { Click-Element $btn }
-    Write-Log "VPN: clicked Connect"
+    try { [void][WRNative]::SetForegroundWindow([IntPtr]$hit.Window.Current.NativeWindowHandle) } catch {}
+    $btn = $hit.Element
+    $how = "invoked"
+    try { $btn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
+    catch { Click-Element $btn; $how = "clicked" }
+    Write-Log ("VPN: {0} Connect ({1} in '{2}')" -f $how, $btn.Current.ControlType.ProgrammaticName, $hit.Window.Current.Name)
 
     # The MSOE / Microsoft sign-in window (middle of the screen).
-    $login = Wait-Window "(?i)sign in|login|microsoft|msoe" 90 "^GlobalProtect$"
+    $login = Wait-Window "(?i)sign in|login|microsoft|msoe" 20 "^GlobalProtect$"
+    if ($null -eq $login -and $how -eq "invoked") {
+        # Some apps accept the automation "invoke" without acting on it: click it with the mouse.
+        $again = Find-GpConnect 3
+        if ($null -ne $again) {
+            try { [void][WRNative]::SetForegroundWindow([IntPtr]$again.Window.Current.NativeWindowHandle) } catch {}
+            Click-Element $again.Element
+            Write-Log "VPN: Connect still showing after invoke; clicked it with the mouse"
+        }
+    }
+    if ($null -eq $login) { $login = Wait-Window "(?i)sign in|login|microsoft|msoe" 70 "^GlobalProtect$" }
     if ($null -eq $login) {
         if (Wait-Rosie 30) { Write-Log "VPN: connected without a sign-in"; return $true }
         Write-Log "VPN: no sign-in window"; Save-Screenshot "signin_window"; return $false

@@ -141,7 +141,7 @@ The PC must **stay logged in and unlocked** (the screen may turn off), because t
 GlobalProtect and the sign-in window.
 
 1. **Copy the folder** `scripts/windows/werewolf_runner/` from the repo to the PC, for example to
-   `C:\werewolf_runner\`. Use `git clone`/`git pull` of the repo, or copy the 3 files and `.env.example`.
+   `C:\werewolf_runner\`. Use `git clone`/`git pull` of the repo, or copy the `.ps1` files and `.env.example`.
 2. **Create `.env`.** Copy `.env.example` to `.env` in the same folder and fill in:
    * `ROSIE_PASSWORD`: your Rosie password;
    * `VPN_PIN`: the PIN the Microsoft sign-in asks for.
@@ -187,9 +187,12 @@ GlobalProtect and the sign-in window.
 * **Submitting:** when the run has no job, run `next_job.sh run6`. If the run has a `STOP` file it
   doesn't submit.
 
-**Logs:** `logs\runner_YYYYMMDD.log` next to the script. When a sign-in step can't find its window,
-the runner also saves a full-screen screenshot (`logs\*_gp_window.png`, `*_signin_window.png`,
-`*_pin_window.png`, `*_after_pin.png`). Check them if the VPN step fails.
+**Logs:** `logs\runner_YYYYMMDD.log` next to the script. When a sign-in step can't find what it
+needs, the runner also saves a full-screen screenshot (`logs\*_gp_connect.png`,
+`*_signin_window.png`, `*_pin_window.png`, `*_after_pin.png`); for the Connect step it also writes
+`logs\*_gp_tree.txt`, every element Windows sees in GlobalProtect's windows. Check them if the VPN
+step fails. `Inspect-GlobalProtect.ps1` (same folder) shows the same on demand without clicking
+anything.
 
 ---
 
@@ -219,7 +222,7 @@ the runner also saves a full-screen screenshot (`logs\*_gp_window.png`, `*_signi
 |---|---|
 | `gave_up` alert: a process crashed 3 times, the job ended | Read the log named in the alert (`run6/logs/main_<job>_<train/play><slot>.log`). Fix it; the runner submits the next job anyway. To pause the loop meanwhile: `stop.sh run6`. |
 | "no working python on dh-dgx1-…" | V100 nodes need the torch-cu126 overlay (see `scripts/training/werewolf_continuous/README.md`, "Python on the GPU nodes"). |
-| Windows log: `VPN: no GlobalProtect window` / `no Connect button` | Check `GP_SHORTCUT` in `.env`; open GlobalProtect by hand once to see its window title and button names (the screenshot in `logs\` shows what the runner saw). |
+| Windows log: `VPN: no Connect control in N GlobalProtect window(s)` | The runner saved `logs\<time>_gp_connect.png` (screenshot) and `logs\<time>_gp_tree.txt` (what Windows sees inside GlobalProtect). Also check `GP_SHORTCUT` in `.env`. To look yourself: open the GlobalProtect panel (not connected), then run `powershell -ExecutionPolicy Bypass -File .\Inspect-GlobalProtect.ps1` (writes `logs\<time>_gp_inspect.txt` + `.png`), and `... -File .\Inspect-GlobalProtect.ps1 -Hover` while holding the mouse over Connect (writes `logs\<time>_gp_hover.txt`). Send those files and I'll adjust the matching. |
 | `VPN: no sign-in window` / `no PIN window` | The sign-in window's title or layout differs from what the runner expects (any window titled "Sign in", "Login", "Microsoft" or "MSOE"). Send the screenshot; I'll adjust the matching. |
 | Windows log: `SSH: ... error` | Wrong `ROSIE_PASSWORD`, or the VPN dropped (the runner reconnects on its own). |
 | `queued job …` alert and it waits long | Every H100/V100 is busy. The queued 3-H100 job starts when 3 free up; nothing else to do. |

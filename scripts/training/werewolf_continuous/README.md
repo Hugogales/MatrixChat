@@ -1,5 +1,10 @@
 # Always-on Werewolf RL (`werewolf_continuous`)
 
+> **Now job by job (Dec 2026):** Rosie's QOS `chain` allows one job at a time. Nothing queues or
+> re-submits jobs any more (no chains, no keeper cron, no gap jobs); `next_job.sh` submits each
+> job after the previous one ends. **[runthis.md](../../../runthis.md) is the current how-to;** the
+> sections below on chains, the keeper and gap jobs describe the old setup.
+
 This loop keeps a set of GPUs on Rosie busy improving the Werewolf model until
 you stop it. Some GPUs **play games** with the current policy, the others
 **train** on those games (PPO, as described in `WEREWOLF_RL_PLAN.md`), and new

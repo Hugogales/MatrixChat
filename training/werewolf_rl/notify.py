@@ -39,6 +39,12 @@ CLI:
     python -m training.werewolf_rl.notify install-cron    # add the 2-minute relay to this node's crontab
     python -m training.werewolf_rl.notify uninstall-cron
     python -m training.werewolf_rl.notify send --event crash --run_dir RUN "message"
+
+Report graphs go out as ntfy attachments (``send_file`` / ``notify_file``); the other providers
+cannot carry files. Anonymous ntfy.sh (what notify.env uses: no NTFY_TOKEN) allows, per IP,
+2 MB per attachment, 20 MB stored at a time (each attachment is deleted after 3 h), 350 MB of
+attachment traffic and 250 messages a day (``https://ntfy.sh/v1/account``, checked 2026-12-20).
+The report graphs are small palette PNGs (~50-150 KB), so a day of hourly reports stays far below.
 """
 
 from __future__ import annotations
@@ -65,11 +71,13 @@ GATEWAYS = {
 }
 SMS_CHARS = 160
 NTFY_PRIORITY = {"stopped": "urgent", "gave_up": "high", "crash": "high", "start": "default", "test": "default",
-                 "status": "default", "report": "default", "gpu": "default"}
+                 "status": "default", "report": "default", "gpu": "default", "attention": "high",
+                 "graph": "low"}  # graphs follow the report's text message: shown, but no second buzz
 NTFY_TAGS = {"stopped": "rotating_light", "gave_up": "warning", "crash": "warning", "start": "rocket",
              "status": "information_source", "report": "bar_chart", "gpu": "inbox_tray",
-             "test": "white_check_mark"}
+             "test": "white_check_mark", "attention": "warning", "graph": "chart_with_upwards_trend"}
 NTFY_MAX_CHARS = 3900  # ntfy turns messages over 4096 bytes into attachments
+NTFY_MAX_FILE_BYTES = 2 * 1024 * 1024  # anonymous ntfy.sh attachment limit (per file)
 DEFAULT_OUTBOX = os.path.expanduser("~/.config/werewolf_rl/outbox")
 CRON_MARKER = "# werewolf_rl notify relay"
 DEFAULT_EVENTS = "start,crash,gave_up,stopped"
@@ -93,9 +101,12 @@ def load_config(path=None):
     return cfg
 
 
-def _post(url, fields, auth=None, timeout=15, headers=None, body=None):
-    data = body.encode() if body is not None else urllib.parse.urlencode(fields).encode()
-    request = urllib.request.Request(url, data=data, method="POST")
+def _post(url, fields, auth=None, timeout=15, headers=None, body=None, method="POST"):
+    if isinstance(body, bytes):
+        data = body
+    else:
+        data = body.encode() if body is not None else urllib.parse.urlencode(fields).encode()
+    request = urllib.request.Request(url, data=data, method=method)
     for key, value in (headers or {}).items():
         request.add_header(key, value)
     if auth:
@@ -188,16 +199,8 @@ def _send_with(provider, message, cfg, phone, event=None):
             topic = cfg.get("NTFY_TOPIC", "").strip()
             if not topic:
                 return False, "ntfy needs NTFY_TOPIC"
-            server = cfg.get("NTFY_SERVER", "").strip().rstrip("/") or "https://ntfy.sh"
-            # NTFY_PRIORITY_<EVENT> in notify.env overrides a priority (e.g. NTFY_PRIORITY_REPORT=low: silent).
-            priority = (cfg.get(f"NTFY_PRIORITY_{(event or '').upper()}", "").strip()
-                        or NTFY_PRIORITY.get(event, "default"))
-            headers = {"Title": cfg.get("NTFY_TITLE", "Werewolf RL"),
-                       "Priority": priority,
-                       "Tags": NTFY_TAGS.get(event, "robot")}
-            if cfg.get("NTFY_TOKEN"):
-                headers["Authorization"] = f"Bearer {cfg['NTFY_TOKEN']}"
-            status, body = _post(f"{server}/{topic}", None, headers=headers, body=message)
+            server = _ntfy_server(cfg)
+            status, body = _post(f"{server}/{topic}", None, headers=_ntfy_headers(cfg, event), body=message)
             return 200 <= status < 300, f"ntfy {status} ({server}/{topic[:6]}...)"
         if not phone:
             return False, f"{provider} needs NOTIFY_PHONE"
@@ -221,6 +224,74 @@ def _send_with(provider, message, cfg, phone, event=None):
     except (urllib.error.URLError, OSError, ValueError) as exc:
         detail = exc.read().decode(errors="replace")[:200] if isinstance(exc, urllib.error.HTTPError) else str(exc)
         return False, f"{provider} error: {detail}"
+
+
+def _ntfy_server(cfg):
+    return cfg.get("NTFY_SERVER", "").strip().rstrip("/") or "https://ntfy.sh"
+
+
+def _ntfy_headers(cfg, event):
+    # NTFY_PRIORITY_<EVENT> in notify.env overrides a priority (e.g. NTFY_PRIORITY_REPORT=low: silent).
+    priority = (cfg.get(f"NTFY_PRIORITY_{(event or '').upper()}", "").strip()
+                or NTFY_PRIORITY.get(event, "default"))
+    headers = {"Title": cfg.get("NTFY_TITLE", "Werewolf RL"), "Priority": priority,
+               "Tags": NTFY_TAGS.get(event, "robot")}
+    if cfg.get("NTFY_TOKEN"):
+        headers["Authorization"] = f"Bearer {cfg['NTFY_TOKEN']}"
+    return headers
+
+
+def _header_text(text, limit=300):
+    """One line of plain ASCII: what an HTTP header (ntfy's Message for an attachment) can carry."""
+    flat = " ".join(str(text).split())
+    return flat.encode("ascii", "replace").decode("ascii")[:limit]
+
+
+def send_file(path, caption, cfg=None, event="graph", filename=None):
+    """Send a file (a report graph) as an ntfy attachment with ``caption`` as its text.
+
+    Only ntfy carries files; with another provider this returns ``(False, ...)`` and sends
+    nothing. Returns ``(ok, detail)``; never raises.
+    """
+    cfg = load_config() if cfg is None else cfg
+    if provider_of(cfg) != "ntfy" or not enabled(cfg):
+        return False, "files go out only through ntfy (NOTIFY_PROVIDER=ntfy with NTFY_TOPIC)"
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as exc:
+        return False, f"cannot read {path}: {exc}"
+    if len(data) > NTFY_MAX_FILE_BYTES:
+        return False, f"{os.path.basename(path)} is {len(data)} bytes, over ntfy's {NTFY_MAX_FILE_BYTES}-byte limit"
+    topic = cfg.get("NTFY_TOPIC", "").strip()
+    server = _ntfy_server(cfg)
+    headers = dict(_ntfy_headers(cfg, event), Filename=filename or os.path.basename(path),
+                   Message=_header_text(caption))
+    try:
+        status, _ = _post(f"{server}/{topic}", None, headers=headers, body=data, method="PUT", timeout=60)
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        detail = exc.read().decode(errors="replace")[:200] if isinstance(exc, urllib.error.HTTPError) else str(exc)
+        return False, f"ntfy file failed: {detail}"
+    return 200 <= status < 300, f"ntfy {status} file {max(1, round(len(data) / 1024))} KB ({server}/{topic[:6]}...)"
+
+
+def notify_file(event, path, caption, run_dir=None, cfg=None):
+    """Send a report graph (``send_file``) and log it to ``RUN/chain/notify.log``; returns ok."""
+    cfg = load_config() if cfg is None else cfg
+    if not enabled(cfg):
+        return False
+    ok, detail = send_file(path, caption, cfg, event)
+    print(f"[notify] {event} file: {'ok' if ok else 'FAILED'} ({detail})", flush=True)
+    if run_dir:
+        try:
+            log_path = os.path.join(run_dir, "chain", "notify.log")
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+            with open(log_path, "a") as f:
+                f.write(json.dumps({"t": time.time(), "event": event, "file": path, "message": caption,
+                                    "ok": ok, "detail": detail}) + "\n")
+        except OSError:
+            pass
+    return ok
 
 
 def outbox_dir(cfg):

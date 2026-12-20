@@ -225,40 +225,6 @@ def test_chain_guard_sticky_stop_and_short_runs(tmp_path):
     assert status["stopped"] and "after only 50s" in status["history"][-1]["state"]
 
 
-def test_chain_sh_tops_up_queue(tmp_path):
-    """chain.sh keeps CHAIN_DEPTH follow-ups queued, each after the last, sized from CHAIN_OPTS_<role>."""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    q, log, nxt = tmp_path / "q", tmp_path / "log", tmp_path / "next"
-    q.write_text("601\n")
-    nxt.write_text("700")
-    (bin_dir / "squeue").write_text(f"#!/bin/bash\ncat {q}\n")
-    (bin_dir / "sbatch").write_text(textwrap.dedent(f"""\
-        #!/bin/bash
-        n=$(( $(cat {nxt}) + 1 )); echo $n > {nxt}; echo "$*" >> {log}; echo $n >> {q}
-        echo "Submitted batch job $n"
-        """))
-    for f in bin_dir.iterdir():
-        f.chmod(0o755)
-    run = tmp_path / "run"
-    (run / "chain").mkdir(parents=True)
-    script = textwrap.dedent(f"""\
-        export PATH={bin_dir}:$PATH RUN_DIR={run} CHAIN_SCRIPT=/x/main.sbatch CHAIN_ROLE=v100 CHAIN_DEPTH=3
-        export SLURM_JOB_NAME=wwc-t-v100 SLURM_JOB_ID=500 SLURM_JOB_PARTITION=dgx CUDA_VISIBLE_DEVICES=0,1
-        export CHAIN_OPTS_v100='--partition=dgx --gres=gpu:8'
-        source {REPO}/scripts/training/werewolf_continuous/chain.sh
-        sleep() {{ :; }}
-        _chain_top_up
-        CHAIN_ROLE=gap1 SLURM_JOB_NAME=wwc-t-gap1; : > {q}; _chain_top_up
-        """)
-    subprocess.run(["bash", "-c", script], check=True, capture_output=True, text=True)
-    calls = log.read_text().splitlines()
-    assert calls[0].startswith("--partition=dgx --gres=gpu:8 --job-name=wwc-t-v100 --dependency=afterany:601")
-    assert "--dependency=afterany:701" in calls[1] and "PREV_JOB=701" in calls[1]
-    assert len(calls) == 3                     # 601 + 2 new = depth 3, then 1 for the gap chain
-    assert "--gres=gpu:2 --cpus-per-task=8 --mem=96G" in calls[2] and "afterany:500" in calls[2]
-
-
 CRASH_3_THEN_STOP = 'if [ $n -le 3 ]; then exit 2; fi; touch "$RUN_DIR/STOP"; exit 0'
 
 
@@ -312,9 +278,10 @@ def _run_chain_job(env, role, after=""):
 
 
 def test_chain_job_holds_a_crashed_gpu_until_retry(tmp_path):
-    """A main chain's process that crashed 3 times leaves its GPU held (idle) until start.sh
-    touches RUN/chain/retry; then it restarts. STOP ends the job; chain_start never returns."""
+    """With HOLD_ON_FAILURE=1 (off by default now) a process that crashed 3 times leaves its GPU
+    held (idle) until start.sh touches RUN/chain/retry; then it restarts. STOP ends the job."""
     run, calls, env = _fake_cluster(tmp_path)
+    env["HOLD_ON_FAILURE"] = "1"
     watcher = (f"( while ! ls {run}/chain/holding/v100_500_play0 >/dev/null 2>&1; do /bin/sleep 0.1; done; "
                f"/bin/sleep 1.2; touch {run}/chain/retry ) &")
     out = _run_chain_job(env, "v100", watcher)
@@ -322,31 +289,11 @@ def test_chain_job_holds_a_crashed_gpu_until_retry(tmp_path):
     assert "RETURNED" not in out.stdout
     assert "play0 idle, GPUs kept" in out.stdout and "retry requested: restarting play0" in out.stdout
     alert = next(line for line in out.stdout.splitlines() if line.startswith("[alert] gpu:"))
-    assert "got 1x Tesla V100-SXM2-32GB 32768 MiB on " in alert and "(partition dgx) - v100 job 500" in alert
-    assert "new for this chain, runs until Sat 19:45. working (fake)" in alert and "now holds 12 GPUs" in alert
+    assert "job 500 started with 1x Tesla V100-SXM2-32GB 32768 MiB on " in alert and "(partition dgx)" in alert
+    assert "runs until Sat 19:45. working (fake)" in alert
     assert (tmp_path / "runs").read_text().strip() == "4"       # 3 crashes, then the retried run
     assert os.listdir(run / "chain" / "holding") == []
-    assert "sbatch" in calls.read_text() and "scancel" not in calls.read_text()
-
-
-def test_chain_job_holds_after_three_crashed_jobs_but_gap_stops(tmp_path):
-    run, calls, env = _fake_cluster(tmp_path, sacct_line="FAILED|5")
-    env["PREV_JOB"] = "499"
-    (run / "chain" / "v100.json").write_text(json.dumps({"consecutive_crashes": 2, "history": []}))
-    out = _run_chain_job(env, "v100", f"( /bin/sleep 1.5; touch {run}/STOP ) &")
-    assert out.returncode == 0, out.stdout + out.stderr
-    assert "job idle, GPUs kept: its previous jobs crashed 3 times" in out.stdout
-    assert "takes over from job 499" in out.stdout and "IDLE, GPUs kept: its previous jobs crashed" in out.stdout
-    status = json.loads((run / "chain" / "v100.json").read_text())
-    assert status["holding"] and not status["stopped"]
-    assert "scancel" not in calls.read_text() and "sbatch" in calls.read_text()   # follow-ups stay queued
-    assert not (tmp_path / "runs").exists()                                         # nothing ran on the GPUs
-
-    (run / "STOP").unlink()
-    (run / "chain" / "gap1.json").write_text(json.dumps({"consecutive_crashes": 2, "history": []}))
-    out = _run_chain_job(env, "gap1")
-    assert out.returncode == 0, out.stdout + out.stderr
-    assert "scancel -u" in calls.read_text() and json.loads((run / "chain" / "gap1.json").read_text())["stopped"]
+    assert not calls.exists()                                     # no job submitted or cancelled
 
 
 def test_pause_keeps_the_gpu_and_resumes(tmp_path):
@@ -360,7 +307,7 @@ def test_pause_keeps_the_gpu_and_resumes(tmp_path):
     assert out.returncode == 0, out.stdout + out.stderr
     assert "play0 paused, GPU kept" in out.stdout and "resumed: starting play0" in out.stdout
     assert (tmp_path / "runs").read_text().strip() == "2"
-    assert "scancel" not in calls.read_text() and os.listdir(run / "chain" / "holding") == []
+    assert not calls.exists() and os.listdir(run / "chain" / "holding") == []
 
 
 def test_halt_reason(tmp_path):
@@ -410,42 +357,6 @@ def test_notify_force_overrides_the_event_filter(monkeypatch):
     cfg = {"NOTIFY_PROVIDER": "ntfy", "NTFY_TOPIC": "test-topic", "NOTIFY_EVENTS": "crash"}
     assert nt.notify("status", "a", cfg=cfg) is False and sent == []
     assert nt.notify("status", "b", cfg=cfg, force=True) and sent == ["status"]
-
-
-def test_extra_gap_job_gives_its_gpus_back_when_someone_needs_them(tmp_path):
-    """A gap job on an extra partition asks the keeper every YIELD_POLL s; when told to yield it
-    alerts and cancels itself and its queued follow-up (scancel --name)."""
-    wait_for_cancel = f'while ! grep -q "scancel -u" {tmp_path}/calls 2>/dev/null; do /bin/sleep 0.1; done; ' \
-                      'touch "$RUN_DIR/STOP"; exit 0'
-    run, calls, env = _fake_cluster(tmp_path, player=wait_for_cancel)
-    env.update(SLURM_JOB_PARTITION="dgxh100", EXTRA_GPU_PARTITIONS="dgxh100", YIELD_POLL="0.2")
-    out = _run_chain_job(env, "gap1")
-    assert out.returncode == 0, out.stdout + out.stderr
-    assert "Gap slot: GPUs beyond our chain targets are given back" in out.stdout
-    gave = next(line for line in out.stdout.splitlines() if "gave back" in line)
-    assert "gave back 1x Tesla V100-SXM2-32GB 32768 MiB" in gave and "(partition dgxh100, gap1 job 500, extra GPUs)" in gave
-    assert "another user's job 1 needs them" in gave
-    assert "scancel -u" in calls.read_text() and "--name=wwc-t-gap1" in calls.read_text()
-
-
-def test_every_gap_job_runs_the_yield_watch(tmp_path):
-    """Off the extra partitions too: a gap job is never part of the chains' minimum."""
-    wait_for_cancel = f'while ! grep -q "scancel -u" {tmp_path}/calls 2>/dev/null; do /bin/sleep 0.1; done; ' \
-                      'touch "$RUN_DIR/STOP"; exit 0'
-    run, calls, env = _fake_cluster(tmp_path, player=wait_for_cancel)
-    env.update(SLURM_JOB_PARTITION="dgx", EXTRA_GPU_PARTITIONS="", YIELD_POLL="0.2")
-    out = _run_chain_job(env, "gap1")
-    assert out.returncode == 0, out.stdout + out.stderr
-    assert "gave back" in out.stdout and "--name=wwc-t-gap1" in calls.read_text()
-
-
-def test_chain_jobs_never_run_the_yield_watch(tmp_path):
-    run, calls, env = _fake_cluster(tmp_path)
-    env.update(SLURM_JOB_PARTITION="dgxh100", EXTRA_GPU_PARTITIONS="dgxh100", YIELD_POLL="0.1")
-    watcher = (f"( while ! ls {run}/chain/holding/h100_500_play0 >/dev/null 2>&1; do /bin/sleep 0.1; done; "
-               f"/bin/sleep 1.2; touch {run}/chain/retry ) &")
-    out = _run_chain_job(env, "h100", watcher)
-    assert out.returncode == 0 and not (tmp_path / "yields").exists() and "Gap slot" not in out.stdout
 
 
 FREUNDS = {"NumNodes": "2-2", "NumCPUs": "32", "TresPerNode": "gres/gpu:1", "MinMemoryNode": "256G",
@@ -599,22 +510,22 @@ def test_sbatch_opts_time_min(tmp_path):
     assert "--time-min=00:30:00" in env.split("CHAIN_OPTS_h100=")[1].splitlines()[0]
 
 
-def test_chain_train_gpus_chains_train_and_gap_jobs_play():
-    """Chains train on all their GPUs by default; gap jobs only play unless the keeper says how many
-    stand in for a chain's trainers; TRAIN_GPUS_<role> overrides either."""
+def test_chain_train_gpus_counts_trainers_across_nodes():
+    """JOB_TRAIN_TOTAL (next_job.sh) counts trainers over the whole job: each node trains on what is
+    left of it from its first slot on; without it TRAIN_GPUS_<role> / TRAIN_GPUS (default all)."""
     def k(role, n, **env):
         exports = " ".join(f"{key}={val}" for key, val in env.items())
         script = (f"export CHAIN_ROLE={role} {exports}\n"
                   f"source {REPO}/scripts/training/werewolf_continuous/chain.sh\nchain_train_gpus {n}\n")
-        env0 = {key: val for key, val in os.environ.items() if not key.startswith(("TRAIN_GPUS", "JOB_TRAIN"))}
+        env0 = {key: val for key, val in os.environ.items()
+                if not key.startswith(("TRAIN_GPUS", "JOB_TRAIN", "CHAIN_SLOT_BASE"))}
         return subprocess.run(["bash", "-c", script], env=env0, capture_output=True, text=True,
                               check=True).stdout.strip()
 
-    assert k("h100", 2) == "2"
-    assert k("h100", 4, TRAIN_GPUS=1) == "1" and k("h100", 2, TRAIN_GPUS=5) == "2"
-    assert k("v100", 8, TRAIN_GPUS_v100=0) == "0"
-    assert k("gap1", 8) == "0" and k("gap1", 8, TRAIN_GPUS=2) == "0"
-    assert k("gap1", 4, JOB_TRAIN_GPUS=2) == "2" and k("gap1", 1, JOB_TRAIN_GPUS=2) == "1"
+    assert k("main", 8, JOB_TRAIN_TOTAL=2) == "2" and k("main", 1, JOB_TRAIN_TOTAL=2) == "1"
+    assert k("main", 4, JOB_TRAIN_TOTAL=2, CHAIN_SLOT_BASE=1) == "1"     # node 2 of a 1+4 split
+    assert k("main", 4, JOB_TRAIN_TOTAL=2, CHAIN_SLOT_BASE=8) == "0"     # trainers all on node 1
+    assert k("h100", 2) == "2" and k("h100", 4, TRAIN_GPUS=1) == "1" and k("v100", 8, TRAIN_GPUS_v100=0) == "0"
 
 
 def two_h100_trainers(tmp_path):

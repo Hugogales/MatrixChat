@@ -50,3 +50,7 @@ data/**/*.parquet
 release_artifacts/**/*.zip
 release_artifacts/**/model_state.pt
 release_artifacts/**/*.safetensors
+
+# Windows runner (scripts/windows/werewolf_runner): your secrets and local logs/screenshots
+scripts/windows/werewolf_runner/.env
+scripts/windows/werewolf_runner/logs/

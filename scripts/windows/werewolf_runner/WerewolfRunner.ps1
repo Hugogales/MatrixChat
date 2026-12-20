@@ -1,0 +1,349 @@
+<#
+.SYNOPSIS
+  Keeps the MSOE VPN (GlobalProtect) up and submits each next 24 h job of the Werewolf RL run on
+  Rosie, once the previous one has ended. Windows PowerShell 5.1; runs at logon (Scheduled Task,
+  see Install-WerewolfRunner.ps1) or by hand:  powershell -ExecutionPolicy Bypass -File WerewolfRunner.ps1
+
+.DESCRIPTION
+  Rosie QOS "chain" allows one job at a time. Nothing on Rosie queues or re-submits jobs; this
+  script is the automated submitter (the admins know it is automated):
+
+  1. VPN. If Rosie is not reachable, it starts GlobalProtect (GP_SHORTCUT), clicks "Connect",
+     clicks the e-mail field of the Microsoft sign-in window, picks the autofilled account below
+     it, types VPN_PIN into the PIN prompt and presses Enter, then waits for Rosie. Every
+     VPN_RESTART_MINUTES (23 h 55 min) after a successful connect it ends GlobalProtect
+     (PanGPA.exe) and does the same again.
+  2. Rosie. One Posh-SSH session (password from .env), reconnected when it drops. It runs
+       scripts/training/werewolf_continuous/next_job.sh RUN_NAME --status
+     and, when the run has no job, next_job.sh RUN_NAME (which sends the daily report and submits
+     the next job). Checks are CHECK_MIN..CHECK_MAX minutes apart (random, never under 5); for a
+     running job it checks right after the job's end time, so the next job goes in within 5 min.
+
+  Logs and screenshots of failed sign-in steps go to LOG_DIR (default .\logs).
+  The desktop must stay logged in and unlocked: clicks and keystrokes need it.
+#>
+
+$ErrorActionPreference = "Stop"
+$Here = Split-Path -Parent $MyInvocation.MyCommand.Path
+
+# --------------------------------------------------------------------------------------------
+# Settings (.env next to this script)
+# --------------------------------------------------------------------------------------------
+function Read-DotEnv([string]$Path) {
+    if (-not (Test-Path $Path)) { throw "Missing ${Path} - copy .env.example to .env and fill it in." }
+    $cfg = @{}
+    foreach ($line in Get-Content -LiteralPath $Path) {
+        $t = $line.Trim()
+        if ($t -eq "" -or $t.StartsWith("#")) { continue }
+        $i = $t.IndexOf("=")
+        if ($i -lt 1) { continue }
+        $cfg[$t.Substring(0, $i).Trim()] = $t.Substring($i + 1).Trim()
+    }
+    return $cfg
+}
+
+$Cfg = Read-DotEnv (Join-Path $Here ".env")
+function Get-Setting([string]$Key, [string]$Default = "") {
+    if ($Cfg.ContainsKey($Key) -and $Cfg[$Key] -ne "") { return $Cfg[$Key] }
+    return $Default
+}
+$RosieHost   = Get-Setting "ROSIE_HOST" "dh-mgmt4.hpc.msoe.edu"
+$RosieUser   = Get-Setting "ROSIE_USER"
+$RosiePass   = Get-Setting "ROSIE_PASSWORD"
+$VpnPin      = Get-Setting "VPN_PIN"
+$GpShortcut  = Get-Setting "GP_SHORTCUT" "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Palo Alto Networks\GlobalProtect\GlobalProtect.lnk"
+$RunName     = Get-Setting "RUN_NAME" "run6"
+$RemoteRepo  = Get-Setting "REMOTE_REPO" "~/MatrixChat"
+$VpnRestartMinutes = [int](Get-Setting "VPN_RESTART_MINUTES" "1435")
+$CheckMin    = [math]::Max(5, [int](Get-Setting "CHECK_MIN_MINUTES" "5"))
+$CheckMax    = [math]::Max($CheckMin, [int](Get-Setting "CHECK_MAX_MINUTES" "15"))
+$LogDir      = Get-Setting "LOG_DIR" (Join-Path $Here "logs")
+foreach ($k in "ROSIE_USER", "ROSIE_PASSWORD", "VPN_PIN") {
+    if ((Get-Setting $k) -eq "") { throw "$k is empty in .env" }
+}
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+
+function Write-Log([string]$Msg) {
+    $line = "[{0}] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Msg
+    Add-Content -LiteralPath (Join-Path $LogDir ("runner_{0}.log" -f (Get-Date -Format "yyyyMMdd"))) -Value $line
+    Write-Host $line
+}
+
+# One runner at a time.
+$Mutex = New-Object System.Threading.Mutex($false, "Local\WerewolfRunner")
+if (-not $Mutex.WaitOne(0)) { Write-Host "Another WerewolfRunner is already running; exiting."; exit 0 }
+
+# --------------------------------------------------------------------------------------------
+# Mouse, keyboard, screenshots, UI Automation
+# --------------------------------------------------------------------------------------------
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms, System.Drawing
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class WRNative {
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+}
+"@
+[void][WRNative]::SetProcessDPIAware()   # screen coordinates in real pixels whatever the scaling
+$AE = [System.Windows.Automation.AutomationElement]
+$TS = [System.Windows.Automation.TreeScope]
+$CT = [System.Windows.Automation.ControlType]
+
+function Click-At([int]$X, [int]$Y) {
+    [void][WRNative]::SetCursorPos($X, $Y)
+    Start-Sleep -Milliseconds 150
+    [WRNative]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)   # left down
+    [WRNative]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)   # left up
+}
+
+function Click-Element($El) {
+    $r = $El.Current.BoundingRectangle
+    Click-At ([int]($r.X + $r.Width / 2)) ([int]($r.Y + $r.Height / 2))
+}
+
+function Save-Screenshot([string]$Step) {
+    try {
+        $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+        $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+        $path = Join-Path $LogDir ("{0}_{1}.png" -f (Get-Date -Format "yyyyMMdd_HHmmss"), $Step)
+        $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+        $g.Dispose(); $bmp.Dispose()
+        Write-Log "screenshot: $path"
+    } catch { Write-Log "screenshot failed: $_" }
+}
+
+# A top-level window whose name matches $Pattern (and not $Exclude), waiting up to $Seconds.
+function Wait-Window([string]$Pattern, [int]$Seconds, [string]$Exclude = "^$") {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    do {
+        $wins = $AE::RootElement.FindAll($TS::Children, [System.Windows.Automation.Condition]::TrueCondition)
+        foreach ($w in $wins) {
+            try {
+                $n = $w.Current.Name
+                if ($n -match $Pattern -and $n -notmatch $Exclude) { return $w }
+            } catch {}
+        }
+        Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $deadline)
+    return $null
+}
+
+function Find-Descendant($Parent, $ControlType, [string]$NamePattern = "") {
+    if ($null -eq $Parent) { return $null }
+    $cond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $ControlType)
+    foreach ($e in $Parent.FindAll($TS::Descendants, $cond)) {
+        try { if ($NamePattern -eq "" -or $e.Current.Name -match $NamePattern) { return $e } } catch {}
+    }
+    return $null
+}
+
+# --------------------------------------------------------------------------------------------
+# VPN
+# --------------------------------------------------------------------------------------------
+function Test-Rosie {
+    $c = New-Object System.Net.Sockets.TcpClient
+    try {
+        $t = $c.BeginConnect($RosieHost, 22, $null, $null)
+        if (-not $t.AsyncWaitHandle.WaitOne(4000)) { return $false }
+        $c.EndConnect($t)
+        return $true
+    } catch { return $false } finally { $c.Close() }
+}
+
+function Wait-Rosie([int]$Seconds) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    do { if (Test-Rosie) { return $true }; Start-Sleep -Seconds 5 } while ((Get-Date) -lt $deadline)
+    return $false
+}
+
+function Connect-GlobalProtect {
+    Write-Log "VPN: starting GlobalProtect"
+    Start-Process -FilePath $GpShortcut
+    $gp = Wait-Window "^GlobalProtect$" 45
+    if ($null -eq $gp) { Write-Log "VPN: no GlobalProtect window"; Save-Screenshot "gp_window"; return $false }
+    try { [void][WRNative]::SetForegroundWindow([IntPtr]$gp.Current.NativeWindowHandle) } catch {}
+    $btn = Find-Descendant $gp $CT::Button "^Connect$"
+    if ($null -eq $btn) {
+        if (Test-Rosie) { Write-Log "VPN: already connected"; return $true }
+        Write-Log "VPN: no Connect button"; Save-Screenshot "gp_connect"; return $false
+    }
+    try { $btn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { Click-Element $btn }
+    Write-Log "VPN: clicked Connect"
+
+    # The MSOE / Microsoft sign-in window (middle of the screen).
+    $login = Wait-Window "(?i)sign in|login|microsoft|msoe" 90 "^GlobalProtect$"
+    if ($null -eq $login) {
+        if (Wait-Rosie 30) { Write-Log "VPN: connected without a sign-in"; return $true }
+        Write-Log "VPN: no sign-in window"; Save-Screenshot "signin_window"; return $false
+    }
+    Start-Sleep -Seconds 3
+    try { [void][WRNative]::SetForegroundWindow([IntPtr]$login.Current.NativeWindowHandle) } catch {}
+    $field = Find-Descendant $login $CT::Edit
+    if ($null -ne $field) {
+        Click-Element $field
+        $r = $field.Current.BoundingRectangle
+        $ax = [int]($r.X + $r.Width / 2); $ay = [int]($r.Y + $r.Height + 25)
+    } else {
+        # No accessible field: click where it sits in the centred sign-in window.
+        $w = $login.Current.BoundingRectangle
+        $ax = [int]($w.X + $w.Width / 2); $ay = [int]($w.Y + $w.Height * 0.42)
+        Click-At $ax $ay
+        $ay += 40
+    }
+    Write-Log "VPN: clicked the sign-in field"
+    Start-Sleep -Milliseconds 1500
+    Click-At $ax $ay                       # the autofill suggestion right below the field
+    Write-Log "VPN: clicked the autofill suggestion"
+
+    $pinWin = Wait-Window "(?i)windows security|making sure|pin|passkey" 20
+    if ($null -eq $pinWin) {
+        # Second try: pick the suggestion with the keyboard.
+        try { if ($null -ne $field) { Click-Element $field } else { Click-At $ax ($ay - 40) } } catch {}
+        Start-Sleep -Milliseconds 800
+        [System.Windows.Forms.SendKeys]::SendWait("{DOWN}{ENTER}")
+        $pinWin = Wait-Window "(?i)windows security|making sure|pin|passkey" 20
+    }
+    if ($null -ne $pinWin) {
+        try { [void][WRNative]::SetForegroundWindow([IntPtr]$pinWin.Current.NativeWindowHandle) } catch {}
+        $pinBox = Find-Descendant $pinWin $CT::Edit
+        if ($null -ne $pinBox) { try { $pinBox.SetFocus() } catch { Click-Element $pinBox } }
+    } else {
+        Write-Log "VPN: no PIN window found; typing the PIN into the focused window"
+        Save-Screenshot "pin_window"
+    }
+    Start-Sleep -Milliseconds 500
+    [System.Windows.Forms.SendKeys]::SendWait($VpnPin)
+    [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+    Write-Log "VPN: entered the PIN"
+
+    if (Wait-Rosie 180) { Write-Log "VPN: connected (Rosie reachable)"; return $true }
+    Write-Log "VPN: still no Rosie 3 min after the PIN"
+    Save-Screenshot "after_pin"
+    return $false
+}
+
+function Restart-GlobalProtect {
+    Write-Log "VPN: restarting GlobalProtect ($VpnRestartMinutes min after the last connect)"
+    Get-Process -Name "PanGPA" -ErrorAction SilentlyContinue | Stop-Process -Force
+    Start-Sleep -Seconds 10
+    return (Connect-GlobalProtect)
+}
+
+$Script:VpnSince = $null      # when the VPN was last (re)connected by this runner
+$Script:VpnBackoff = 1
+
+function Ensure-Vpn {
+    if (Test-Rosie) {
+        if ($null -eq $Script:VpnSince) { $Script:VpnSince = Get-Date; Write-Log "VPN: Rosie reachable" }
+        if (((Get-Date) - $Script:VpnSince).TotalMinutes -lt $VpnRestartMinutes) { return $true }
+        Close-Rosie
+        $ok = Restart-GlobalProtect
+    } else {
+        Close-Rosie
+        $ok = Connect-GlobalProtect
+    }
+    if ($ok) { $Script:VpnSince = Get-Date; $Script:VpnBackoff = 1; return $true }
+    $wait = [math]::Min(30, 2 * $Script:VpnBackoff)
+    Write-Log "VPN: connect failed; trying again in $wait min"
+    $Script:VpnBackoff = $wait
+    Start-Sleep -Seconds (60 * $wait)
+    return $false
+}
+
+# --------------------------------------------------------------------------------------------
+# Rosie (Posh-SSH)
+# --------------------------------------------------------------------------------------------
+if (-not (Get-Module -ListAvailable -Name Posh-SSH)) {
+    throw "Posh-SSH is not installed: run  Install-Module Posh-SSH -Scope CurrentUser  (see runthis.md)"
+}
+Import-Module Posh-SSH
+$Cred = New-Object System.Management.Automation.PSCredential($RosieUser, (ConvertTo-SecureString $RosiePass -AsPlainText -Force))
+$Script:Ssh = $null
+
+function Close-Rosie {
+    if ($null -ne $Script:Ssh) {
+        try { Remove-SSHSession -SessionId $Script:Ssh.SessionId | Out-Null } catch {}
+        $Script:Ssh = $null
+    }
+}
+
+function Ensure-Rosie {
+    if ($null -ne $Script:Ssh -and $Script:Ssh.Connected) { return }
+    Close-Rosie
+    Write-Log "SSH: connecting to $RosieUser@$RosieHost"
+    $Script:Ssh = New-SSHSession -ComputerName $RosieHost -Credential $Cred -AcceptKey -ConnectionTimeout 30 -KeepAliveInterval 60
+}
+
+# Run next_job.sh on Rosie; returns its KEY=VALUE lines as a hashtable.
+function Invoke-NextJob([string]$Extra = "") {
+    Ensure-Rosie
+    $cmd = "cd $RemoteRepo && scripts/training/werewolf_continuous/next_job.sh $RunName $Extra"
+    $r = Invoke-SSHCommand -SessionId $Script:Ssh.SessionId -Command $cmd -TimeOut 600
+    $out = @{}
+    foreach ($line in $r.Output) {
+        $i = $line.IndexOf("=")
+        if ($i -gt 0) { $out[$line.Substring(0, $i)] = $line.Substring($i + 1) }
+    }
+    if (-not $out.ContainsKey("STATE")) { $out["STATE"] = "ERROR"; $out["NOTE"] = ($r.Output + $r.Error) -join " | " }
+    return $out
+}
+
+# --------------------------------------------------------------------------------------------
+# Main loop
+# --------------------------------------------------------------------------------------------
+$Rng = New-Object System.Random
+function Next-CheckAfter([double]$MinMinutes, [double]$MaxMinutes) {
+    return (Get-Date).AddMinutes($MinMinutes + $Rng.NextDouble() * ($MaxMinutes - $MinMinutes))
+}
+
+Write-Log "runner started (run $RunName on $RosieHost; checks every $CheckMin-$CheckMax min)"
+$NextCheck = Get-Date
+while ($true) {
+    try {
+        if (-not (Ensure-Vpn)) { continue }
+        if ((Get-Date) -ge $NextCheck) {
+            $st = Invoke-NextJob "--status"
+            $offset = 0
+            if ($st.ContainsKey("NOW_EPOCH")) {   # Rosie's clock vs this PC's
+                $offset = [double]$st["NOW_EPOCH"] - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+            }
+            switch ($st["STATE"]) {
+                "NONE" {
+                    Write-Log "Rosie: the run has no job; submitting the next one"
+                    $sub = Invoke-NextJob
+                    Write-Log ("Rosie: next_job.sh -> " + (($sub.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join " "))
+                    $NextCheck = Next-CheckAfter $CheckMin $CheckMax
+                }
+                "RUNNING" {
+                    $NextCheck = Next-CheckAfter $CheckMin $CheckMax
+                    if ($st.ContainsKey("END_EPOCH")) {
+                        $endLocal = [DateTimeOffset]::FromUnixTimeSeconds([long]([double]$st["END_EPOCH"] - $offset)).LocalDateTime
+                        $justAfter = $endLocal.AddSeconds(60)
+                        $earliest = (Get-Date).AddMinutes(5)
+                        if ($justAfter -lt $NextCheck) { $NextCheck = $justAfter }
+                        if ($NextCheck -lt $earliest) { $NextCheck = $earliest }   # never less than 5 min apart
+                        Write-Log ("Rosie: job {0} running until {1:HH:mm}; next check {2:HH:mm}" -f $st["JOB"], $endLocal, $NextCheck)
+                    }
+                }
+                "STOPPED" {
+                    Write-Log "Rosie: the run is stopped (STOP file); not submitting"
+                    $NextCheck = Next-CheckAfter 30 60
+                }
+                default {
+                    Write-Log ("Rosie: state {0} ({1})" -f $st["STATE"], $st["NOTE"])
+                    $NextCheck = Next-CheckAfter $CheckMin $CheckMax
+                }
+            }
+        }
+    } catch {
+        Write-Log "error: $_"
+        Close-Rosie
+        $NextCheck = Next-CheckAfter $CheckMin $CheckMax
+    }
+    Start-Sleep -Seconds 30
+}

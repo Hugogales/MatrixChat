@@ -1028,6 +1028,10 @@ def main(argv=None):
         print(f"chains: {', '.join(f'{c['role']}={c['gpus']}x{c['partition']}' + (f' ({c['nodes']} nodes)' if c.get('nodes', 1) > 1 else '') for c in spec['chains'])}; "
               f"depth {spec['depth']}; job cap {spec['job_cap']}; gap slots {len(gap_roles(spec))} "
               f"on {','.join(spec['gap_partitions'])}")
+    elif a.cmd in ("tick", "install-cron") and os.environ.get("WEREWOLF_ALLOW_KEEPER_TICK") != "1":
+        # Job by job (Rosie QOS "chain"): nothing may queue or re-submit jobs on its own.
+        raise SystemExit(f"keeper {a.cmd} is disabled: jobs are submitted one at a time by "
+                         "scripts/training/werewolf_continuous/next_job.sh after the previous one ends")
     elif a.cmd == "tick":
         stamp = time.strftime("%F %T")
         summary = locked_tick(run_dir, dry_run=a.dry_run, start=a.start,

@@ -1,4 +1,4 @@
-"""report.py: the status page (status.sh) and the hourly ntfy GPU report."""
+"""report.py: the status page (status.sh) and sending the hourly ntfy report once per clock hour."""
 
 import json
 import os
@@ -9,6 +9,7 @@ import pytest
 from training.werewolf_rl import continuous as cont
 from training.werewolf_rl import keeper as kp
 from training.werewolf_rl import report as rp
+from training.werewolf_rl import run_report as rr
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -118,7 +119,7 @@ def test_snapshot_rows_and_counts(run):
     assert t["version"] == 3 and t["steps"] == 1 and t["steps_last_hour"] == 1 and t["last"]["kl_ref"] == 0.0123
 
 
-def test_status_page_and_phone_report(run):
+def test_status_page(run):
     run, now = run
     blocker = {"job": "302079", "user": "someone", "start": "2026-11-20T20:36:45", "planned_nodes": ["dh-dgxh100-1"]}
     s = rp.snapshot(run, slurm=slurm_for(blocker), now=now)
@@ -128,17 +129,11 @@ def test_status_page_and_phone_report(run):
     assert "v100b 600 on dh-dgx1-1: all 4 V100 IDLE - no python here runs torch on the GPU" in page
     assert "gpu4  play  playing   game 13: day 2 vote" in page
     assert "last 4 games: Village won 50%" in page and "(+1 under older rules)" in page
-    phone = rp.format_report(s)
-    assert "someone" not in phone and "behind an older job" in phone      # no other users' names in pushes
-    # one line per job with its GPUs' states, then the last hour's training block (run_report)
-    assert "v100 8xV100 dh-dgx1-2 (20h00m left): 3 training, 1 leading, 1 playing" in phone
-    assert "v100b 4xV100 dh-dgx1-1 (20h00m left): 4 IDLE (no python here runs torch on the GPU)" in phone
-    assert "Training (last h): 1 step" in phone and "Games (last h): 1 trained on" in phone
-    assert len(phone) < 3900
 
 
-def test_report_goes_out_once_per_clock_hour(run):
+def test_report_goes_out_once_per_clock_hour(run, monkeypatch):
     run, now = run
+    monkeypatch.setattr(rr, "_job_info", lambda run_name: None)          # no squeue in tests
     spec = kp.read_launch(run)
     assert spec["report_minutes"] == 60
     sent, state = [], {}

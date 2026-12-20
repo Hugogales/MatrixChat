@@ -35,11 +35,12 @@ from . import continuous as cont
 
 LANG_KEYS = ("overlap_rate", "interruption_rate", "silence_fraction", "mean_utterance_words",
              "short_utterance_share", "filler_share", "distinct_2", "self_repetition", "speaking_gini",
-             "name_mention_rate")
+             "name_mention_rate", "utterances_per_day", "interruptions_per_day")
 LANG_LABEL = {"overlap_rate": "overlap", "interruption_rate": "interrupt", "silence_fraction": "silence",
               "mean_utterance_words": "words/utt", "short_utterance_share": "short utts",
               "filler_share": "filler", "distinct_2": "distinct-2", "self_repetition": "self-rep",
-              "speaking_gini": "talk gini", "name_mention_rate": "name mentions"}
+              "speaking_gini": "talk gini", "name_mention_rate": "name mentions",
+              "utterances_per_day": "utterances/day", "interruptions_per_day": "interruptions/day"}
 EPOCH_KEYS = ("ppo_loss", "conv_loss", "kl_text", "kl_speak", "kl_ref", "approx_kl_old", "ppo_clip_frac",
               "grad_norm", "activity_grad_norm", "filler", "invalid_vocab", "self_rep", "echo", "floor_penalty")
 ROLES = ("Villager", "Seer", "Werewolf")
@@ -93,6 +94,9 @@ def aggregate(rows):
            "v_from": rows[0].get("policy_version"), "v_to": rows[-1].get("policy_version"),
            "t_from": rows[0]["t"], "t_to": rows[-1]["t"],
            "village_win_rate": _wmean((r.get("village_win_rate"), g(r)) for r in rows),
+           "werewolf_win_rate": _wmean((r.get("werewolf_win_rate", None if r.get("village_win_rate") is None
+                                              else 1 - r["village_win_rate"]), g(r)) for r in rows),
+           "round_reward_per_turn": _wmean((r.get("mean_round_reward_per_turn"), g(r)) for r in rows),
            "mean_days": _wmean((r.get("mean_days"), g(r)) for r in rows),
            "speak_rate": _wmean((r.get("mean_speak_rate"), g(r)) for r in rows),
            "step_minutes": _wmean((r.get("step_seconds", 0) / 60, 1) for r in rows),
@@ -104,7 +108,8 @@ def aggregate(rows):
         if not any(cells):
             continue
         out["by_role"][role] = {k: _wmean((c.get(k), g(r)) for c, r in zip(cells, rows))
-                                for k in ("win_rate", "s_vote", "s_suspicion", "s_win", "ev_round", "ev_game")}
+                                for k in ("win_rate", "s_vote", "s_suspicion", "r_round", "s_win", "ev_round",
+                                          "ev_game")}
     out["language"] = {k: _wmean(((r.get("language") or {}).get(k), g(r)) for r in rows) for k in LANG_KEYS}
     last = [(r.get("epochs") or [{}])[-1] for r in policy]
     out["epoch"] = {k: _wmean((e.get(k), 1) for e in last) for k in EPOCH_KEYS}
@@ -199,6 +204,7 @@ def reference_summary(run_dir, refresh=True):
     n = len(results)
     summary = {"count": len(files), "games": n, "t": time.time(),
                "village_win_rate": sum(r.get("winner") == "Village" for r in results) / n,
+               "werewolf_win_rate": sum(r.get("winner") == "Werewolves" for r in results) / n,
                "mean_days": sum(r.get("days_played", 0) for r in results) / n,
                "language": {k: lang.get(k) for k in LANG_KEYS}, "by_role": roles}
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -243,6 +249,10 @@ def pct(v):
     return "-" if v is None else f"{100 * v:.0f}%"
 
 
+def pct1(v):
+    return "-" if v is None else f"{100 * v:.1f}%"
+
+
 def vote_acc(s_vote):
     """Share of ballots on the other team, from the mean S_vote (+1 right team, -1 own team)."""
     return None if s_vote is None else (s_vote + 1) / 2
@@ -266,72 +276,289 @@ def _trend(a, b, nd=2, as_pct=False):
     return f"{f(a)}->{f(b)}"
 
 
+
+
 # ----------------------------------------------------------------------------
-# Hourly detail block (appended to the hourly ntfy report)
+# The phone report (hourly and daily share one format; agreed 2026-12-20)
 # ----------------------------------------------------------------------------
-def hourly_block(run_dir, now, rows=None):
-    rows = dated_steps(run_dir) if rows is None else rows
-    cur = aggregate(window(run_dir, now - 3600, now, rows))
-    prev = aggregate(window(run_dir, now - 7200, now - 3600, rows))
-    ref = reference_summary(run_dir)
-    target = reference_target(run_dir)
-    out = []
-    if target:
-        have = len(cont.reference_games(run_dir))
-        if have < target:
-            out.append(f"SFT reference batch: {have}/{target} games played (training starts after it)")
-    if not cur:
-        out.append("Training: no step in the last hour")
-        return out
-    e, pe = cur["epoch"], (prev or {}).get("epoch", {})
-    vers = f" v{cur['v_from']}->v{cur['v_to']}" if cur["v_from"] is not None and cur["v_to"] is not None else ""
-    line = (f"Training (last h): {cur['steps']} step{'' if cur['steps'] == 1 else 's'}{vers}, "
-            f"{num(cur['step_minutes'], 1)} min/step")
-    if cur["warmup_steps"]:
-        line += f" ({cur['warmup_steps']} critic warm-up)"
-    out.append(line)
-    out.append(f" KL text {_trend(pe.get('kl_text'), e.get('kl_text'), 3)} speak {num(e.get('kl_speak'), 3)}; "
-               f"PPO {num(e.get('ppo_loss'), 3)} conv {num(e.get('conv_loss'), 3)}; clip {pct(e.get('ppo_clip_frac'))}; "
-               f"grad {num(e.get('grad_norm'))}; critic {num(cur.get('critic_loss'), 3)}")
-    ev = " ".join(f"{r[0]} {num(v.get('ev_round'))}/{num(v.get('ev_game'))}"
-                  for r, v in cur["by_role"].items() if v.get("ev_round") is not None)
-    if ev:
-        out.append(f" critic EV round/game: {ev}")
-    br = cur["by_role"]
-    rr = (ref or {}).get("by_role", {})
-    line = f"Games (last h): {cur['games']} trained on; Village win {_trend((prev or {}).get('village_win_rate'), cur['village_win_rate'], as_pct=True)}"
-    if ref:
-        line += f" [SFT {pct(ref['village_win_rate'])}]"
-    line += f"; {num(cur['mean_days'], 1)} days"
-    out.append(line)
+#   <title>: OK | NEEDS ATTENTION (+ one "!" line per problem, attention.py)
+#   Job line (hourly: the running job; daily: GPU-hours of the period's jobs)
+#   Step at / Games total / Win rate / Rewards / Losses / LLM judge / Conversation
+# plus two graphs sent as ntfy attachments (report_graphs.py): rewards and losses.
+HOURLY_GRAPH_HOURS = 24     # hourly graphs: the last 24 h, the last hour shaded
+KEEP_HOURLY_GRAPHS_H = 48   # older hourly graph files are deleted (daily ones are kept)
+
+
+def _job_info(run_name):
+    """The run's live Slurm job: ``{"id", "state", "partition", "nodes", "end", "start", "reason"}`` or None."""
+    from .next_job import run_jobs
+
+    jobs = run_jobs(run_name)
+    return jobs[0] if jobs else None
+
+
+def _job_gpus(jid):
+    """GPUs a running job holds: SLURM_GPUS inside the job, else the per-node GRES from scontrol."""
+    if os.environ.get("SLURM_JOB_ID") == str(jid) and os.environ.get("SLURM_GPUS", "").isdigit():
+        return int(os.environ["SLURM_GPUS"])
+    out = cont._run(["scontrol", "show", "job", "-d", str(jid)])
+    per_node = [int(m.group(1)) for m in re.finditer(r"\bGRES=gpu(?::[\w-]+)?:(\d+)", out)]
+    if per_node:
+        return sum(per_node)
+    m = re.search(r"gres/gpu=(\d+)", out)
+    return int(m.group(1)) if m else None
+
+
+def _workers(run_dir, jid):
+    """(training, playing) processes of job ``jid`` with a live heartbeat."""
+    from .distributed import alive_heartbeats
+    from .report import HEARTBEAT_DEAD
+
+    t = sum(str(h.get("job")) == str(jid) for h in alive_heartbeats(run_dir, "trainer_", HEARTBEAT_DEAD))
+    p = sum(str(h.get("job")) == str(jid) for h in alive_heartbeats(run_dir, "player_", HEARTBEAT_DEAD))
+    return t, p
+
+
+def job_line(run_dir, run, now, job):
+    from .report import dur, kind_of
+
+    if not job:
+        return "Job: none running or queued (the Windows runner submits the next one)"
+    if job["state"] not in ("RUNNING", "CONFIGURING", "COMPLETING"):
+        start = (f", Slurm's estimated start {time.strftime('%m-%d %H:%M', time.localtime(job['start']))}"
+                 if job.get("start") else "")
+        return f"Job {job['id']}: queued on {job['partition']} ({job.get('reason') or '-'}){start}"
+    gpus = _job_gpus(job["id"])
+    t, p = _workers(run_dir, job["id"])
+    kind = kind_of(job["partition"])
+    line = f"Job {job['id']}: {gpus if gpus else '?'}x{kind} on {job.get('nodes') or '-'}, {t} training + {p} playing"
+    if gpus and t + p < gpus:
+        line += f" ({gpus - t - p} not working)"
+    if job.get("end"):
+        line += f", {dur(job['end'] - now)} left"
+    return line
+
+
+def _period_jobs_line(run, t0, t1):
+    use = _gpu_use(run, t0, t1)
+    if not use or not use["gpu_hours"]:
+        return "Jobs: no Slurm accounting for this period"
+    return ("Jobs: " + ", ".join(f"{v:.0f} GPU-hours ({k})" for k, v in sorted(use["gpu_hours"].items()))
+            + "; ended: " + (", ".join(f"{k} {v}" for k, v in sorted(use["states"].items())) or "-"))
+
+
+def _sft(v, fmt):
+    return f" [SFT {fmt(v)}]" if v is not None else ""
+
+
+def _role_line(label, cur, ref, key, fmt):
     bits = []
-    for role, lbl in (("Villager", "Vill->wolf"), ("Seer", "Seer->wolf"), ("Werewolf", "Wolf->not partner")):
-        if role in br:
-            b = f"{lbl} {pct(vote_acc(br[role].get('s_vote')))}"
-            if role in rr:
-                b += f" [SFT {pct(vote_acc(rr[role].get('s_vote')))}]"
-            bits.append(b)
-    if bits:
-        out.append(" votes: " + "; ".join(bits))
-    lang, rl = cur["language"], (ref or {}).get("language", {})
-    bits, oob = [], []
-    for k in LANG_KEYS:
-        v = lang.get(k)
+    for role in ROLES:
+        v = (cur.get(role) or {}).get(key)
         if v is None:
             continue
-        b = f"{LANG_LABEL[k]} {num(v, 1 if k == 'mean_utterance_words' else 2)}"
-        extra = [x for x in ((f"SFT {num(rl.get(k), 1 if k == 'mean_utterance_words' else 2)}" if rl.get(k) is not None else ""),
-                             (f"h {band_text(k)}" if band_text(k) else "")) if x]
-        if extra:
-            b += f" [{' | '.join(extra)}]"
-        bits.append(b)
-        if out_of_band(k, v):
-            oob.append(LANG_LABEL[k])
-    if bits:
-        out.append("Talk (last h) [SFT | human]: " + "; ".join(bits))
-    if oob:
-        out.append(" outside the human band: " + ", ".join(oob))
+        bits.append(f"{role} {fmt(v)}" + _sft((ref.get(role) or {}).get(key), fmt))
+    return f" {label}: " + ", ".join(bits) if bits else None
+
+
+def _conversation(cur, ref):
+    lang, rl = cur["language"], (ref or {}).get("language", {})
+    mark = lambda k: "!" if out_of_band(k, lang.get(k)) else " "  # noqa: E731
+    out = []
+    ipd, ir = lang.get("interruptions_per_day"), lang.get("interruption_rate")
+    if ipd is not None or ir is not None:
+        sft = [x for x in (num(rl.get("interruptions_per_day"), 1) if rl.get("interruptions_per_day") is not None else "",
+                           pct1(rl.get("interruption_rate")) if rl.get("interruption_rate") is not None else "") if x]
+        out.append(f"{mark('interruption_rate')}interruptions: {num(ipd, 1)} per day, {pct1(ir)} of utterances "
+                   f"[{('SFT ' + ', '.join(sft) + ' | ') if sft else ''}human <={100 * human_bands()['interruption_rate'][1]:.1f}%]")
+    upd, w, days = lang.get("utterances_per_day"), lang.get("mean_utterance_words"), cur.get("mean_days")
+    sft = [num(rl.get("utterances_per_day"), 1) if rl.get("utterances_per_day") is not None else "-",
+           num(rl.get("mean_utterance_words"), 1) if rl.get("mean_utterance_words") is not None else "-",
+           num((ref or {}).get("mean_days"), 2) if (ref or {}).get("mean_days") is not None else "-"]
+    out.append(f"{mark('mean_utterance_words')}length: {num(upd, 1)} utterances per day, {num(w, 1)} words each, "
+               f"{num(days, 2)} days per game [{('SFT ' + ', '.join(sft) + ' | ') if ref else ''}"
+               f"human {band_text('mean_utterance_words')} words]")
+    gini = lang.get("speaking_gini")
+    line = (f"{mark('speaking_gini')}fairness: talk Gini {num(gini, 2)} (0 = all talk equally) "
+            f"[{('SFT ' + num(rl.get('speaking_gini'), 2) + ' | ') if rl.get('speaking_gini') is not None else ''}"
+            f"human {band_text('speaking_gini')}]")
+    vw = cur.get("village_win_rate")
+    if ref and vw is not None and ref.get("village_win_rate") is not None:
+        p = two_prop_p(vw, cur["games"], ref["village_win_rate"], ref["games"])
+        line += (f"; game balance: Village wins {pct(vw)} vs SFT {pct(ref['village_win_rate'])}"
+                 + (f" (p={p:.2g})" if p is not None else ""))
+    elif vw is not None:
+        line += f"; game balance: Village wins {pct(vw)} (no SFT reference yet)"
+    out.append(line)
     return out
+
+
+def _period_t0(kind, run_dir, now, rows, hours=None):
+    if hours:
+        return now - hours * 3600
+    if kind == "hourly":
+        return now - 3600
+    last = load_state(run_dir).get("last_t")
+    return last or (rows[0]["t"] - 1 if rows else now - 86400)
+
+
+def build(kind, run_dir, now=None, hours=None, rows=None, job="lookup", graphs=True):
+    """The phone report for the last hour (``hourly``) or since the last daily report (``daily``).
+
+    Returns ``{"kind", "title", "text", "graphs": [(path, caption)], "problems", "t0", "now"}``.
+    ``job``: the run's Slurm job (default: looked up with squeue; ``None`` = no job).
+    """
+    from . import attention
+
+    now = time.time() if now is None else now
+    rows = dated_steps(run_dir) if rows is None else rows
+    run = os.path.basename(os.path.normpath(run_dir))
+    t0 = _period_t0(kind, run_dir, now, rows, hours)
+    period = "last hour" if kind == "hourly" else "this period"
+    in_period = "in the last hour" if kind == "hourly" else "in this period"
+    cur_rows = window(run_dir, t0, now, rows)
+    cur = aggregate(cur_rows)
+    ref = reference_summary(run_dir)
+    if job == "lookup":
+        job = _job_info(run) if kind == "hourly" else None
+    running = bool(job and job["state"] in ("RUNNING", "CONFIGURING", "COMPLETING"))
+
+    target = reference_target(run_dir)
+    ref_files = cont.reference_games(run_dir)
+    ref_pending = bool(target) and len(ref_files) < target
+    ref_done_t = None
+    if target and not ref_pending and ref_files:
+        try:
+            ref_done_t = max(os.path.getmtime(p) for p in ref_files)
+        except OSError:
+            ref_done_t = None
+    paused = cont.pause_requested(run_dir) or cont.stop_requested(run_dir)
+    problems = attention.check(kind, run_dir, now, rows, cur, ref, t0,
+                               job_start=job.get("start") if running else None,
+                               reference_pending=ref_pending, reference_done_t=ref_done_t,
+                               paused=paused or (kind == "hourly" and not running))
+    flagged = attention.history(run_dir, t0, now, "hourly") if kind == "daily" else None
+    verdict = attention.verdict_lines(problems, flagged)
+
+    if kind == "hourly":
+        title = f"Werewolf RL {run} hourly {time.strftime('%H:%M', time.localtime(now))}"
+    else:
+        span = (f"{time.strftime('%m-%d %H:%M', time.localtime(t0))} to "
+                f"{time.strftime('%m-%d %H:%M', time.localtime(now))}, {(now - t0) / 3600:.1f} h")
+        title = f"Werewolf RL {run} daily report ({span})"
+    flags = (" STOPPED" if cont.stop_requested(run_dir) else "") + (" PAUSED" if cont.pause_requested(run_dir) else "")
+    out = [f"{title}{flags}: {verdict[0]}"] + verdict[1:]
+    out.append(job_line(run_dir, run, now, job) if kind == "hourly" else _period_jobs_line(run, t0, now))
+
+    # Step at / games total
+    if rows:
+        last = rows[-1]
+        line = f"Step at: {last['step']} (policy v{last.get('policy_version')})"
+        line += (f"; +{cur['steps']} step{'' if cur['steps'] == 1 else 's'} {in_period}, "
+                 f"{num(cur['step_minutes'], 1)} min/step" if cur else f"; no step {in_period}")
+        if cur and cur["warmup_steps"]:
+            line += f" ({cur['warmup_steps']} critic warm-up)"
+        out.append(line)
+    else:
+        out.append("Step at: 0 (training hasn't made a step yet)")
+    total = sum(r.get("games", 1) for r in rows)
+    line = f"Games total: {total:,} played and trained on (+{(cur or {}).get('games', 0):,} {in_period})"
+    if target:
+        line += f"; SFT reference {len(ref_files)}/{target}"
+        if ref_pending:
+            line += " (training starts after it)"
+    out.append(line)
+
+    if cur:
+        rr = (ref or {}).get("by_role", {})
+        wolf_ref = (ref or {}).get("werewolf_win_rate")
+        if wolf_ref is None and (ref or {}).get("village_win_rate") is not None:
+            wolf_ref = 1 - ref["village_win_rate"]
+        out.append(f"Win rate ({period}): Village {pct(cur['village_win_rate'])}"
+                   f"{_sft((ref or {}).get('village_win_rate'), pct)} (Villager, Seer), "
+                   f"Werewolves {pct(cur['werewolf_win_rate'])}{_sft(wolf_ref, pct)} (Werewolf)")
+        out.append(f"Rewards ({period}; graph below):")
+        br = cur["by_role"]
+        for line in (_role_line("round reward per ballot", br, rr, "r_round", lambda v: f"{v:+.2f}"),
+                     _role_line("vote accuracy", {k: {"v": vote_acc(v.get("s_vote"))} for k, v in br.items()},
+                                {k: {"v": vote_acc(v.get("s_vote"))} for k, v in rr.items()}, "v", pct),
+                     _role_line("suspicion", br, rr, "s_suspicion", lambda v: f"{v:+.2f}"),
+                     _role_line("game reward S_win", br, rr, "s_win", lambda v: f"{v:+.2f}")):
+            if line:
+                out.append(line)
+        if cur.get("round_reward_per_turn") is not None:
+            out.append(f" round reward per turn: {cur['round_reward_per_turn']:+.4f}")
+        e = cur["epoch"]
+        bits = [f"PPO {num(e.get('ppo_loss'), 4)}", f"conversation {num(e.get('conv_loss'), 4)}",
+                f"critic {num(cur.get('critic_loss'), 4)}",
+                f"KL to SFT text {num(e.get('kl_text'), 3)} speak {num(e.get('kl_speak'), 3)}",
+                f"grad norm {num(e.get('grad_norm'), 3)}", f"clip {pct(e.get('ppo_clip_frac'))}"]
+        out.append(f"Losses ({period}; graph below): " + ", ".join(bits))
+    else:
+        out.append(f"Win rate / rewards / losses: no training step {in_period}")
+
+    # LLM judge: written but NOT switched on yet (training/werewolf_rl/judge.py says how).
+    # from . import judge
+    # out.append(judge.report_line(run_dir, t0, now))
+    out.append("LLM judge: not set up yet")
+
+    if cur:
+        out.append(f"Conversation ({period}):")
+        out += [" " + x for x in _conversation(cur, ref)]
+    text = "\n".join(out)[:MAX_CHARS]
+
+    pics = []
+    if graphs and rows:
+        folder = os.path.join(run_dir, "reports", "graphs")
+        stem = f"{kind}_{time.strftime('%Y%m%d_%H%M', time.localtime(now))}"
+        when = time.strftime("%m-%d %H:%M", time.localtime(now))
+        try:
+            from .report_graphs import make_graphs
+
+            if kind == "hourly":
+                drawn = make_graphs(rows, folder, stem, f"{run} hourly {when} (last {HOURLY_GRAPH_HOURS} h)",
+                                    t_from=now - HOURLY_GRAPH_HOURS * 3600, shade=(t0, now), ref=ref)
+                span_txt = f"last {HOURLY_GRAPH_HOURS} h, last hour shaded"
+            else:
+                drawn = make_graphs(rows, folder, stem, f"{run} daily {when} (whole run)", shade=(t0, now), ref=ref)
+                span_txt = "whole run, this period shaded"
+            pics = [(path, f"Werewolf RL {run} {kind} {when}: {what} graph ({span_txt})") for path, what in drawn]
+        except Exception as exc:  # noqa: BLE001 - the text report still goes out
+            text = (text + f"\n(graphs unavailable: {exc})")[:MAX_CHARS]
+        _prune_graphs(folder, now)
+    return {"kind": kind, "title": title, "text": text, "graphs": pics, "problems": problems, "t0": t0, "now": now}
+
+
+def _prune_graphs(folder, now):
+    for p in glob.glob(os.path.join(folder, "hourly_*.png")):
+        try:
+            if os.path.getmtime(p) < now - KEEP_HOURLY_GRAPHS_H * 3600:
+                os.remove(p)
+        except OSError:
+            pass
+
+
+def deliver(rep, run_dir, send=None, send_file=None):
+    """Send a built report: the text, then each graph, then any new "needs attention" alert.
+
+    ``send(event, message, run_dir, force)`` / ``send_file(event, path, caption, run_dir)`` default
+    to notify.notify / notify.notify_file. Given only ``send`` (tests), no file is sent.
+    Returns whether the text went out.
+    """
+    from . import attention
+
+    if send is None:
+        from .notify import notify as send
+        from .notify import notify_file as default_file
+
+        send_file = send_file or default_file
+    ok = bool(send("report", rep["text"], run_dir, force=True))
+    if send_file is not None:
+        for path, caption in rep["graphs"]:
+            send_file("graph", path, caption, run_dir)
+    run = os.path.basename(os.path.normpath(run_dir))
+    attention.update(run_dir, rep["kind"], rep["now"], rep["problems"], run, send=send)
+    return ok
 
 
 # ----------------------------------------------------------------------------
@@ -358,11 +585,6 @@ def due(run_dir, now, rows=None, hours=25.0):
     return now - since >= hours * 3600
 
 
-def _halves(run_dir, t0, t1, rows):
-    mid = (t0 + t1) / 2
-    return aggregate(window(run_dir, t0, mid, rows)), aggregate(window(run_dir, mid, t1, rows))
-
-
 def _gpu_use(run_name, t0, t1):
     """GPU-hours of the run's jobs inside [t0, t1] per partition and job kind (sacct)."""
     start = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t0 - 86400))
@@ -387,149 +609,28 @@ def _gpu_use(run_name, t0, t1):
         if hours <= 0:
             continue
         role = name[len(f"wwc-{run_name}-"):]
-        key = f"{'spare' if role.startswith('gap') else role} {part}"
+        key = f"{role} {part}"
         use[key] = use.get(key, 0.0) + int(m.group(1)) * hours
         states[state.split()[0]] += 1
     return {"gpu_hours": use, "states": dict(states)}
 
 
-def _top_utterances(run_dir, t0, t1, k=5):
-    texts, total = Counter(), 0
-    for p in glob.glob(os.path.join(run_dir, "samples", "step_*.json")):
-        try:
-            if not (t0 < os.path.getmtime(p) <= t1):
-                continue
-            with open(p) as f:
-                g = json.load(f)
-        except (OSError, ValueError):
-            continue
-        for ph in g.get("phases", []):
-            for d in ph.get("discussion", []) if ph.get("phase") == "day" else []:
-                t = " ".join(d.get("text", "").lower().split())
-                if t:
-                    texts[t] += 1
-                    total += 1
-    return [(t, c / total) for t, c in texts.most_common(k)] if total else []
+def send_daily(run_dir, now=None, hours=None, send=None, save=True, send_file=None):
+    """Build, save (``reports/daily_<date>.md`` + graphs) and, with ``send``, send the daily report.
 
-
-def daily_messages(run_dir, now=None, hours=None):
-    """The three daily messages (title, body) for the time since the last daily report."""
+    next_job.py calls this before it submits the next job. Returns ``[(title, text)]``.
+    """
     now = time.time() if now is None else now
-    rows = dated_steps(run_dir)
-    state = load_state(run_dir)
-    t0 = now - hours * 3600 if hours else (state.get("last_t") or (rows[0]["t"] - 1 if rows else now - 86400))
-    cur = aggregate(window(run_dir, t0, now, rows))
-    a, b = _halves(run_dir, t0, now, rows)
-    ref = reference_summary(run_dir)
-    run = os.path.basename(os.path.normpath(run_dir))
-    span = f"{time.strftime('%m-%d %H:%M', time.localtime(t0))} to {time.strftime('%m-%d %H:%M', time.localtime(now))}"
-    if not cur:
-        return [(f"Werewolf RL {run} daily report", f"{span}: no training step in this period.")]
-    rr = (ref or {}).get("by_role", {})
-    a, b = a or {}, b or {}
-    # 1. games vs SFT
-    g = [f"{span} ({(now - t0) / 3600:.1f} h): {cur['steps']} steps (v{cur['v_from']}->v{cur['v_to']}), "
-         f"{cur['games']} games trained on. First half -> second half of the period; [SFT reference]."]
-    if ref:
-        g.append(f"SFT reference: {ref['games']} games by the untouched baseline before training.")
-    else:
-        g.append("SFT reference: not available yet.")
-    vw = cur["village_win_rate"]
-    line = f"Village win: {pct(vw)} ({_trend(a.get('village_win_rate'), b.get('village_win_rate'), as_pct=True)})"
-    if ref:
-        p = two_prop_p(vw, cur["games"], ref["village_win_rate"], ref["games"])
-        line += f" [SFT {pct(ref['village_win_rate'])}{'' if p is None else f', p={p:.2g}'}]"
-    g.append(line)
-    g.append(f"Days per game: {num(cur['mean_days'], 2)} ({_trend(a.get('mean_days'), b.get('mean_days'))})"
-             + (f" [SFT {num(ref['mean_days'], 2)}]" if ref else ""))
-    for role in ROLES:
-        x = cur["by_role"].get(role)
-        if not x:
-            continue
-        xa, xb = (a.get("by_role") or {}).get(role, {}), (b.get("by_role") or {}).get(role, {})
-        what = "votes on the other team" if role != "Werewolf" else "votes not on a partner"
-        line = (f"{role}: win {pct(x.get('win_rate'))}; {what} {pct(vote_acc(x.get('s_vote')))} "
-                f"({_trend(vote_acc(xa.get('s_vote')), vote_acc(xb.get('s_vote')), as_pct=True)}); "
-                f"suspicion score {num(x.get('s_suspicion'))} ({_trend(xa.get('s_suspicion'), xb.get('s_suspicion'))})")
-        if role in rr:
-            line += (f" [SFT win {pct(rr[role].get('win_rate'))}, votes {pct(vote_acc(rr[role].get('s_vote')))}, "
-                     f"susp {num(rr[role].get('s_suspicion'))}]")
-        g.append(line)
-    g.append("Chance for a Villager ballot on a Werewolf: 2 of the 6 others on day 1 (33%).")
-    # 2. conversation quality
-    c = ["Each line: this period (first half -> second half) [SFT | human band]. ! = outside the human band."]
-    rl = (ref or {}).get("language", {})
-    for k in LANG_KEYS:
-        v = cur["language"].get(k)
-        if v is None:
-            continue
-        nd = 1 if k == "mean_utterance_words" else 3
-        extra = [x for x in ((f"SFT {num(rl.get(k), nd)}" if rl.get(k) is not None else ""),
-                             band_text(k)) if x]
-        c.append(f"{'!' if out_of_band(k, v) else ' '} {LANG_LABEL[k]}: {num(v, nd)} "
-                 f"({_trend((a.get('language') or {}).get(k), (b.get('language') or {}).get(k), nd)})"
-                 + (f" [{' | '.join(extra)}]" if extra else ""))
-    c.append(f"  speak rate: {num(cur['speak_rate'], 3)} ({_trend(a.get('speak_rate'), b.get('speak_rate'), 3)})")
-    top = _top_utterances(run_dir, t0, now)
-    if top:
-        c.append("Most common utterances (decoded samples): " +
-                 "; ".join(f"\"{t[:40]}\" {100 * s:.1f}%" for t, s in top))
-    # 3. training health
-    e, ea, eb = cur["epoch"], a.get("epoch") or {}, b.get("epoch") or {}
-    h = [f"Steps: {cur['steps']} in {(cur['t_to'] - cur['t_from']) / 3600:.1f} h "
-         f"({cur['steps'] / max((now - t0) / 3600, 1e-6):.1f}/h), {num(cur['step_minutes'], 1)} min each"
-         + (f", {cur['warmup_steps']} critic warm-up" if cur["warmup_steps"] else "")]
-    for k, lbl, nd in (("kl_text", "KL to SFT, text", 4), ("kl_speak", "KL to SFT, speak", 4),
-                       ("ppo_loss", "PPO loss", 4), ("conv_loss", "conversation loss", 4),
-                       ("ppo_clip_frac", "clip fraction", 4), ("approx_kl_old", "approx KL vs old", 5),
-                       ("grad_norm", "grad norm", 3), ("activity_grad_norm", "activity grad norm", 3),
-                       ("filler", "filler term", 4), ("invalid_vocab", "invalid-vocab term", 4),
-                       ("self_rep", "self-repetition term", 4), ("echo", "echo term", 4)):
-        if e.get(k) is not None:
-            h.append(f"{lbl}: {num(e[k], nd)} ({_trend(ea.get(k), eb.get(k), nd)})")
-    h.append(f"critic loss: {num(cur.get('critic_loss'), 4)} ({_trend(a.get('critic_loss'), b.get('critic_loss'), 4)})")
-    ev = "; ".join(f"{r} {num(v.get('ev_round'))}/{num(v.get('ev_game'))}" for r, v in cur["by_role"].items()
-                   if v.get("ev_round") is not None or v.get("ev_game") is not None)
-    if ev:
-        h.append(f"critic explained variance, round/game: {ev}")
-    if cur["bands"]:
-        top = sorted(cur["bands"].items(), key=lambda kv: -abs(kv[1]))[:4]
-        h.append("largest speaking-band terms: " + ", ".join(f"{k} {num(v, 3)}" for k, v in top))
-    h.append(f"logp mismatch max: {num(cur['logp_mismatch_max'], 2)}; tasks reassigned: {cur['reassigned_tasks']}")
-    use = _gpu_use(run, t0, now)
-    if use and use["gpu_hours"]:
-        h.append("GPU-hours: " + ", ".join(f"{k} {v:.0f}" for k, v in sorted(use["gpu_hours"].items()))
-                 + "; job ends: " + ", ".join(f"{k} {v}" for k, v in sorted(use["states"].items())))
-    try:
-        gave = sum(1 for line in open(os.path.join(run_dir, "keeper", "keeper.log"))
-                   if "giving back extra GPUs" in line and _log_time(line, t0, now))
-        h.append(f"spare GPUs given back to other users: {gave} time(s)")
-    except OSError:
-        pass
-    return [(f"Werewolf RL {run} daily 1/3: games vs SFT", "\n".join(g)[:MAX_CHARS]),
-            (f"Werewolf RL {run} daily 2/3: conversation", "\n".join(c)[:MAX_CHARS]),
-            (f"Werewolf RL {run} daily 3/3: training health", "\n".join(h)[:MAX_CHARS])]
-
-
-def _log_time(line, t0, t1):
-    m = re.match(r"\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\]", line)
-    if not m:
-        return False
-    t = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
-    return t0 < t <= t1
-
-
-def send_daily(run_dir, now=None, hours=None, send=None, save=True):
-    """Build, save (reports/daily_<date>.md) and send the daily report; returns the messages."""
-    now = time.time() if now is None else now
-    msgs = daily_messages(run_dir, now, hours)
+    rep = build("daily", run_dir, now, hours)
     if save:
         folder = os.path.join(run_dir, "reports")
         os.makedirs(folder, exist_ok=True)
         with open(os.path.join(folder, time.strftime("daily_%Y%m%d_%H%M.md", time.localtime(now))), "w") as f:
-            f.write("\n\n".join(f"## {t}\n\n{b}" for t, b in msgs) + "\n")
+            f.write(f"## {rep['title']}\n\n{rep['text']}\n")
+            for path, caption in rep["graphs"]:
+                f.write(f"\n![{caption}](graphs/{os.path.basename(path)})\n")
     if send is not None:
-        ok = [bool(send("report", f"{t}\n{b}", run_dir, force=True)) for t, b in msgs]
+        ok = deliver(rep, run_dir, send, send_file)
         if hours is None:
-            cont.atomic_write_json(_state_path(run_dir), {"last_t": now, "sent_ok": all(ok)})
-    return msgs
+            cont.atomic_write_json(_state_path(run_dir), {"last_t": now, "sent_ok": ok})
+    return [(rep["title"], rep["text"])]

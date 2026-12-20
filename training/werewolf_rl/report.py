@@ -1,9 +1,13 @@
-"""Status of an always-on Werewolf RL run: every chain, job and GPU (status.sh, hourly ntfy report).
+"""Status of an always-on Werewolf RL run (status.sh) and the hourly / daily ntfy reports.
 
     python -m training.werewolf_rl.report status --run_dir RUN           # what status.sh prints
     python -m training.werewolf_rl.report hourly --run_dir RUN [--send]  # the hourly ntfy report
     python -m training.werewolf_rl.report daily --run_dir RUN [--send] [--if_due] [--hours H]
-                                                                          # the daily run report (run_report.py)
+                                                                          # the daily ntfy report
+
+The hourly and daily reports share one format (``run_report.build``): a "needs attention"
+verdict, the job, step, games, win rate, rewards, losses, LLM judge (not set up yet) and
+conversation, plus a rewards graph and a losses graph sent as ntfy attachments.
 
 ``snapshot`` gathers everything into one dict:
 
@@ -21,9 +25,9 @@
   rules (timing/game_*.jsonl).
 * The keeper's last tick and the alerts.
 
-``format_status`` renders it for a terminal and ``format_report`` for a phone.
-The keeper's cron tick calls ``maybe_send_report`` every 5 minutes; it sends once
-per ``report_minutes`` (launch.json, default 60), on the clock hour.
+``format_status`` renders it for a terminal. The in-job watcher (chain.sh) calls
+``report hourly --send --if_due`` every 5 minutes; ``maybe_send_report`` sends once per
+``report_minutes`` (launch.json, default 60), on the clock hour.
 """
 
 import argparse
@@ -463,47 +467,6 @@ def format_status(s):
     return "\n".join(out)
 
 
-def format_report(s):
-    """The hourly phone report: GPUs held, one line per job (its GPUs' states), then the last hour's
-    training, games and conversation (run_report.hourly_block)."""
-    t, g = s["training"], s["games"]
-    when = time.strftime("%H:%M", time.localtime(s["now"]))
-    flags = (" STOPPED" if s["stop"] else "") + (" PAUSED" if s["pause"] else "")
-    out = [f"Werewolf RL {s['run']} {when}{flags}", _gpus_line(s)]
-    line = (f"Training: policy v{t['version']}, {t['steps']} step{'' if t['steps'] == 1 else 's'} "
-            f"({t['steps_last_hour']} last hour)")
-    if t["lease"] and t["lease"].get("step") is not None:
-        line += f"; leader on step {t['lease'].get('step')} ({t['lease'].get('phase') or '-'})"
-    out.append(line)
-    line = f"Games: {g['last_hour']} last hour, pool {g['pool']}"
-    if g["recent"]:
-        line += (f"; last {g['recent']}: Village {100 * g['village_win_rate']:.0f}%, "
-                 f"{g['mean_days']:.1f} days, {g['mean_minutes']:.0f} min")
-    out.append(line)
-    for c in s["chains"]:
-        target = f"{c['target']}x{kind_of(c['partition'])}" if not c["gap"] else "spare"
-        if not c["running"]:
-            out.append(f"{c['role']} {target}: " + (_waiting_text(c["next"], s["now"], with_user=False) if c["next"]
-                                                     else "no jobs"))
-            continue
-        for j in c["running"]:
-            rows = j["rows"]
-            label = f"spare {j['gpus']}x{j['kind']}" if c["gap"] else target
-            counts = {}
-            for r in rows:
-                key = f"{r['state']}" if r["state"] not in ("IDLE", "paused", "down") else f"{r['state']} ({short(r['detail'], 40)})"
-                counts[key] = counts.get(key, 0) + 1
-            out.append(f"{c['role']} {label} {j['node']} ({dur(j['time_left'])} left): "
-                       + ", ".join(f"{n} {k}" for k, n in sorted(counts.items(), key=lambda kv: -kv[1])))
-    try:
-        from . import run_report
-
-        out += run_report.hourly_block(s["run_dir"], s["now"])
-    except Exception as exc:  # noqa: BLE001 - the GPU part still goes out
-        out.append(f"(training details unavailable: {exc})")
-    return "\n".join(out)[:cont_max()]
-
-
 def cont_max():
     from .notify import NTFY_MAX_CHARS
 
@@ -511,20 +474,22 @@ def cont_max():
 
 
 # ----------------------------------------------------------------------------
-# Hourly sending (keeper tick)
+# Hourly sending (the in-job watcher)
 # ----------------------------------------------------------------------------
-def maybe_send_report(run_dir, spec, state, now, slurm=None, send=None):
-    """Send the GPU report once per ``report_minutes`` (clock-aligned). Updates ``state``."""
+def maybe_send_report(run_dir, spec, state, now, slurm=None, send=None, send_file=None):
+    """Send the hourly report once per ``report_minutes`` (clock-aligned). Updates ``state``.
+
+    ``send``/``send_file`` default to ntfy (notify.notify / notify_file); given only ``send``
+    (tests), no graph is sent. ``slurm`` is unused (kept for the old keeper tick's call)."""
+    from . import run_report
+
     minutes = spec.get("report_minutes", 60)
     if not minutes:
         return False
     slot = int(now // (minutes * 60))
     if state.get("report_slot") == slot:
         return False
-    message = format_report(snapshot(run_dir, slurm=slurm, now=now, spec=spec))
-    if send is None:
-        from .notify import notify as send
-    ok = bool(send("report", message, run_dir, force=True))
+    ok = run_report.deliver(run_report.build("hourly", run_dir, now), run_dir, send, send_file)
     state.update(report_slot=slot, last_report=now, last_report_ok=ok)
     return ok
 
@@ -534,10 +499,12 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     st = sub.add_parser("status", help="Print the full status page (status.sh).")
     st.add_argument("--run_dir", required=True)
-    hr = sub.add_parser("hourly", help="Print (and with --send, send) the hourly ntfy GPU report.")
+    hr = sub.add_parser("hourly", help="Print (and with --send, send) the hourly ntfy report and its graphs.")
     hr.add_argument("--run_dir", required=True)
     hr.add_argument("--send", action="store_true")
-    dl = sub.add_parser("daily", help="Print (and with --send, send) the daily run report (3 messages).")
+    hr.add_argument("--if_due", action="store_true",
+                    help="With --send: only if this clock hour's report hasn't gone out (the in-job watcher).")
+    dl = sub.add_parser("daily", help="Print (and with --send, send) the daily ntfy report and its graphs.")
     dl.add_argument("--run_dir", required=True)
     dl.add_argument("--send", action="store_true")
     dl.add_argument("--if_due", action="store_true", help="Only if the last daily report is over 25 h old.")
@@ -554,24 +521,36 @@ def main(argv=None):
         if a.if_due and not run_report.due(run_dir, now):
             print("[daily] not due")
             return
-        send = None
+        send = send_file = None
         if a.send:
             from .notify import notify as send
-        msgs = run_report.send_daily(run_dir, now, a.hours, send=send)
-        for title, body in msgs:
-            print(f"== {title}\n{body}\n")
-        print(f"[daily] {'sent' if a.send else 'printed'} {len(msgs)} message(s)")
+            from .notify import notify_file as send_file
+        msgs = run_report.send_daily(run_dir, now, a.hours, send=send, send_file=send_file)
+        for _, body in msgs:
+            print(body + "\n")
+        print(f"[daily] {'sent' if a.send else 'printed'}; graphs in {os.path.join(run_dir, 'reports', 'graphs')}")
         return
-    s = snapshot(run_dir)
+    if a.cmd == "hourly" and a.send and a.if_due:
+        spec = kp.read_launch(run_dir)
+        path = kp.paths(run_dir)["state"]
+        state = _read_json(path) or {}
+        if maybe_send_report(run_dir, spec, state, time.time()):
+            cont.atomic_write_json(path, state)
+            print("[report] hourly report sent")
+        elif state.get("report_slot") is not None:
+            cont.atomic_write_json(path, state)
+        return
     if a.cmd == "status":
-        print(format_status(s))
+        print(format_status(snapshot(run_dir)))
         return
-    message = format_report(s)
-    print(message)
-    if a.send:
-        from .notify import notify
+    from . import run_report
 
-        print(f"\n[report] {'sent' if notify('report', message, run_dir, force=True) else 'NOT sent'}")
+    rep = run_report.build("hourly", run_dir, time.time())
+    print(rep["text"])
+    for path, _ in rep["graphs"]:
+        print(f"graph: {path}")
+    if a.send:
+        print(f"\n[report] {'sent' if run_report.deliver(rep, run_dir) else 'NOT sent'}")
 
 
 if __name__ == "__main__":

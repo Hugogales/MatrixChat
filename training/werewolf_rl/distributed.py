@@ -873,6 +873,7 @@ class Leader:
             "game_players": sorted({r.get("pool_meta", {}).get("gpu", "?") for r in results}),
             "trainers": sorted({t for t in owner.values()}), "reassigned_tasks": reassigned,
             "village_win_rate": sum(g.info["winner"] == "Village" for g in games) / n,
+            "werewolf_win_rate": sum(g.info["winner"] == "Werewolves" for g in games) / n,
             "mean_days": sum(g.info["days"] for g in games) / n,
             "mean_columns": sum(g.info["columns"] for g in games) / n,
             "mean_discussion_columns_per_game": sum(

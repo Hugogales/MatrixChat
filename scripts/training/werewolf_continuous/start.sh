@@ -3,26 +3,16 @@
 #
 #   scripts/training/werewolf_continuous/start.sh [RUN_NAME]        (default RUN_NAME=run1)
 #
-# Run it on a login node. Nothing has to stay open afterwards. It sets up:
-#   * CHAINS: self-renewing jobs that hold their GPUs (default 4xH100 + 8xV100 +
-#     4xV100). Each GPU job runs trainer.py on half its GPUs and player.py on the
-#     other half; all trainers form one model (file-coordinated, RUN/train) and
-#     all games go into one pool. Each chain keeps CHAIN_DEPTH (14) follow-up jobs
-#     queued (--dependency=afterany), so at every 24 h handover the next job has
-#     been waiting for two weeks and is first in line for the GPUs. A chain job
-#     never gives its GPUs back early: whatever fails, it keeps them (idle) until
-#     its time limit, STOP, or a rerun of this script, which makes it retry.
-#   * the keeper (cron on this login node, every 5 min, training/werewolf_rl/keeper.py):
-#     re-creates a chain that lost all its jobs, tops up its queue, and puts the
-#     job slots the chains leave free (Rosie: at most 4 running jobs per user) to
-#     work as "gap" jobs sized to the free GPUs, while the chains are still short
-#     of their target.
-# Running it again is safe: it only adds what is missing, resets crash counters,
-# and tells idle (held) GPUs to retry (touches RUN/chain/retry).
-# Resizing a chain: change CHAINS and rerun; jobs already queued keep their old
-# size (stop.sh --now first to apply it at once).
+# Run it on a login node. Job by job (Rosie QOS "chain": one job at a time, at most 24 h):
+#   * it writes the run's settings once: RUN/game_config.json (GAME_ARGS), RUN/launch.json and
+#     RUN/launch.env (trainer/player flags, checkpoint, ...), from runs/<RUN_NAME>.env if present;
+#   * then it runs next_job.sh, which submits the run's first job if the run has none.
+# It never queues follow-up jobs and installs no cron: every later job is submitted by
+# next_job.sh after the previous one has ended (by hand, or by the Windows runner: runthis.md).
+# Running it again is safe: it rewrites the settings, resets crash counters, resumes a paused
+# job (removes PAUSE) and submits nothing while the run still has a job.
 #
-# Pause for an update (keeps every GPU and the place in the queue), then resume:
+# Pause for an update (the running job keeps its GPUs), then resume:
 #         scripts/training/werewolf_continuous/stop.sh [RUN_NAME] --pause; ...; start.sh [RUN_NAME]
 # Stop:   scripts/training/werewolf_continuous/stop.sh  [RUN_NAME] [--now]
 # start.sh and stop.sh send an ntfy status alert with the queue (README section 8).
@@ -73,7 +63,7 @@ HYPERPARAMETERS="${HYPERPARAMETERS:-hyperparameters/adaptcleanv3_cand_00003.json
 MODEL_PATH="${MODEL_PATH:-models/Qwen3-4B-Instruct-2507}"
 CHAINS="${CHAINS:-h100:dgxh100:2}"
 CHAIN_DEPTH="${CHAIN_DEPTH:-14}"
-HOLD_ON_FAILURE="${HOLD_ON_FAILURE:-1}"
+HOLD_ON_FAILURE="${HOLD_ON_FAILURE:-0}"
 GAP_PARTITIONS="${GAP_PARTITIONS-dgx,dgxh100}"
 CPUS_PER_GPU="${CPUS_PER_GPU:-4}"
 MEM_PER_GPU_GB="${MEM_PER_GPU_GB:-48}"
@@ -129,11 +119,9 @@ python -m training.werewolf_rl.keeper write-launch --run_dir "$RUN_DIR" --run_na
   --cpus_per_gpu "$CPUS_PER_GPU" --mem_per_gpu_gb "$MEM_PER_GPU_GB" --extra_sbatch "$EXTRA_SBATCH" \
   --report_minutes "$REPORT_MINUTES" --time_min "$TIME_MIN" --extra_partitions "$EXTRA_GPU_PARTITIONS" "${env_opts[@]}"
 
-# Queue whatever is missing now (chains with their follow-ups, a gap job) instead of waiting for cron.
-python -m training.werewolf_rl.keeper tick --run_dir "$RUN_DIR" --start
-if [ "$KEEPER" = 1 ]; then
-  python -m training.werewolf_rl.keeper install-cron --run_dir "$RUN_DIR"
-fi
+# Job by job (Rosie QOS "chain"): start.sh never queues follow-ups, installs no cron and runs no
+# keeper. It only writes the run's settings; next_job.sh (at the end) submits the first job, and
+# after that every job is submitted by next_job.sh once the previous one has ended.
 
 # Warn about queued jobs whose size differs from CHAINS (they keep their size).
 python - "$RUN_DIR" <<'EOF'
@@ -160,6 +148,9 @@ case "$was" in
 esac
 python -m training.werewolf_rl.keeper announce --run_dir "$RUN_DIR" "$headline" || true
 echo "Run dir: $RUN_DIR"
+echo "Next job (submits only if the run has none):"
+"$REPO/scripts/training/werewolf_continuous/next_job.sh" "$RUN_NAME" || true
 echo "Status:  scripts/training/werewolf_continuous/status.sh $RUN_NAME"
-echo "Pause:   scripts/training/werewolf_continuous/stop.sh $RUN_NAME --pause   (keeps GPUs and queue; start.sh resumes)"
-echo "Stop:    scripts/training/werewolf_continuous/stop.sh $RUN_NAME   (gives up the queue; add --now to cancel immediately)"
+echo "Pause:   scripts/training/werewolf_continuous/stop.sh $RUN_NAME --pause   (keeps the job's GPUs; start.sh resumes)"
+echo "Stop:    scripts/training/werewolf_continuous/stop.sh $RUN_NAME --now   (cancels the job; STOP also blocks next_job.sh)"
+echo "Next:    scripts/training/werewolf_continuous/next_job.sh $RUN_NAME   (after the job ends; the Windows runner does this)"

@@ -523,8 +523,12 @@ def test_two_werewolves_and_seer_end_to_end_and_logging(tiny_policy):
     assert int(g.turn_role[g.turn_agent == seer_idx][0]) == 1  # Seer's dedicated EMA slot
     lang = batch_language_summary([result], tok)
     assert "out_of_band" in lang and "overlap_rate" in lang
+    # counts per discussion day for the phone reports
+    assert lang["utterances_per_day"] is not None and lang["interruptions_per_day"] is not None
+    assert lang["interruptions_per_day"] <= lang["utterances_per_day"]
     by_role = batch_role_summary([result], RewardConfig(win_split=1, win_lot_expected=1))
     assert set(by_role) == {"Villager", "Seer", "Werewolf"}
+    assert all("r_round" in v for v in by_role.values())
 
 
 def test_system_tags_wrap_only_game_system_facts(tiny_policy):

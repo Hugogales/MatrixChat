@@ -302,18 +302,22 @@ def batch_language_summary(results, tokenizer=None):
     keys = ("overlap_rate", "interruption_rate", "silence_fraction", "mean_utterance_words",
             "mean_utterance_tokens", "short_utterance_share", "filler_share", "distinct_2",
             "self_repetition", "speaking_gini", "name_mention_rate")
-    vals = {k: [] for k in keys}
+    # Counts per discussion day (the phone reports show "how many", not only rates).
+    counts = ("utterances_per_day", "interruptions_per_day")
+    vals = {k: [] for k in keys + counts}
     for r in results:
         if "rollout" not in r:
             continue
         for day in cm.days_from_game_result(r):
             if not day["columns"]:
                 continue
-            g = cm.day_metrics(day["columns"], decode=tokenizer, names=day["names"],
-                               players=day["players"])["game"]
+            m = cm.day_metrics(day["columns"], decode=tokenizer, names=day["names"], players=day["players"])
+            g = m["game"]
             for k in keys:
                 if g.get(k) is not None:
                     vals[k].append(float(g[k]))
+            vals["utterances_per_day"].append(float(g.get("n_utterances") or 0))
+            vals["interruptions_per_day"].append(float(sum(bool(u.get("interruption")) for u in m["utterances"])))
     summary = {k: (round(sum(v) / len(v), 4) if v else None) for k, v in vals.items()}
     oob = []
     for k, (lo, hi) in HUMAN_K2_BANDS.items():
@@ -329,9 +333,10 @@ def batch_language_summary(results, tokenizer=None):
 
 
 def batch_role_summary(results, reward_cfg: RewardConfig, critic_fit=None):
-    """Per-role table (Villager / Seer / Werewolf): win rate, mean S_vote, S_suspicion, S_win,
-    and critic explained variance."""
-    acc = {role: {"wins": [], "s_vote": [], "s_susp": [], "s_win": []} for role in ROLES}
+    """Per-role table (Villager / Seer / Werewolf): win rate, mean S_vote, S_suspicion, r_round
+    (the round reward per ballot: w_suspicion * S_suspicion + w_vote * S_vote), S_win, and critic
+    explained variance."""
+    acc = {role: {"wins": [], "s_vote": [], "s_susp": [], "s_win": [], "r_round": []} for role in ROLES}
     for r in results:
         ev = r["events"]
         roles = ev["roles"]
@@ -350,6 +355,8 @@ def batch_role_summary(results, reward_cfg: RewardConfig, critic_fit=None):
             if role in acc:
                 acc[role]["s_vote"].append(float(rv["s_vote"]))
                 acc[role]["s_susp"].append(float(rv["s_suspicion"]))
+                if rv.get("r_round") is not None:
+                    acc[role]["r_round"].append(float(rv["r_round"]))
     mean = lambda xs: round(sum(xs) / len(xs), 4) if xs else None  # noqa: E731
     ev_r = (critic_fit or {}).get("ev_round_by_role", {})
     ev_g = (critic_fit or {}).get("ev_game_by_role", {})
@@ -362,6 +369,7 @@ def batch_role_summary(results, reward_cfg: RewardConfig, critic_fit=None):
             "win_rate": mean(row["wins"]),
             "s_vote": mean(row["s_vote"]),
             "s_suspicion": mean(row["s_susp"]),
+            "r_round": mean(row["r_round"]),
             "s_win": mean(row["s_win"]),
             "ev_round": round(ev_r[role], 4) if ev_r.get(role) is not None else None,
             "ev_game": round(ev_g[role], 4) if ev_g.get(role) is not None else None,

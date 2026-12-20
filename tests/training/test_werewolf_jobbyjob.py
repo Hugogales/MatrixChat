@@ -1,6 +1,7 @@
-"""Job-by-job mode (run6): multi-node player job, no queued follow-ups (each job submits its own
-successor near its end), a spare job that trains or plays by the bottleneck, the SFT reference
-batch, and the hourly / daily ntfy reports."""
+"""Job-by-job mode (Rosie QOS "chain": one job at a time): jobs never submit or queue jobs,
+next_job.py is the only submitter (one partition, every usable free GPU), multi-node jobs launch
+one step per node with that node's GPUs, a broken job ends, the SFT reference batch, and the
+hourly / daily ntfy reports."""
 
 import json
 import os
@@ -11,6 +12,7 @@ import pytest
 
 from training.werewolf_rl import continuous as cont
 from training.werewolf_rl import keeper as kp
+from training.werewolf_rl import next_job as nj
 from training.werewolf_rl import run_report as rr
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -95,136 +97,166 @@ def test_squeue_counts_gpus_on_every_node(monkeypatch):
     assert jobs["901"]["gpus"] == 16 and jobs["901"]["nodes"] == 2 and jobs["902"]["gpus"] == 2
 
 
-def test_no_queue_mode_submits_into_holes_or_on_an_explicit_start(tmp_path):
-    spec = run6_spec(tmp_path)
-    roles = kp.by_role(spec, [job(1, "trainers", part="dgxh100", gpus=2, nodes=1, node="h1")])
-    one_node = {"dgx": {"d1": free(8), "d2": free(3)}, "dgxh100": {}}
-    queue, _, _ = kp.plan(spec, roles, one_node, {}, 0.0)
-    assert queue == []                                             # players need 2 nodes with 8 free
-    queue, _, _ = kp.plan(spec, roles, one_node, {}, 0.0, start=True)
-    assert queue == [("players", None, 1)]                         # start.sh: wait in line for them
-    two_nodes = {"dgx": {"d1": free(8), "d2": free(8)}, "dgxh100": {}}
-    queue, _, _ = kp.plan(spec, roles, two_nodes, {}, 0.0)
-    assert queue == [("players", None, 1)]
-    # a chain that has its job (running or waiting) never gets a second one
-    roles = kp.by_role(spec, [job(1, "trainers", part="dgxh100", gpus=2, nodes=1, node="h1"),
-                              job(2, "players", state="PENDING", reason="Resources", node="")])
-    assert kp.plan(spec, roles, two_nodes, {}, 0.0, start=True)[0] == []
-
-
-def _pool(run, n, version=0):
-    cont.ensure_run_dir(run)
-    for i in range(n):
-        open(os.path.join(cont.run_paths(run)["incoming"], f"v{version:06d}_h_g_{i}.pt"), "w").close()
-
-
-def test_spare_job_trains_when_games_pile_up_else_plays(tmp_path):
-    spec = run6_spec(tmp_path)
-    run = spec["run_dir"]
-    _pool(run, 5)
-    assert kp.spare_role(run, spec) == "play"
-    _pool(run, 40)
-    assert kp.spare_role(run, spec) == "train"
-    jobs = [job(1, "trainers", part="dgxh100", gpus=2, nodes=1, node="h1"), job(2, "players")]
-    fake = FakeSlurm(jobs, {"dgxh100": {"h1": free(0), "h2": free(4, 200, 1900)}, "dgx": {"d3": free(0)}})
-    summary = kp.tick(run, slurm=fake, now=1000.0, wait=False)
-    argv, env = fake.submitted[-1]
-    assert "--job-name=wwc-run6-gap1" in argv and "--gres=gpu:4" in argv and env["JOB_TRAIN_GPUS"] == "4"
-    assert any("spare trains: fresh games are piling up" in a for a in summary["actions"]), summary["actions"]
-    state = json.load(open(os.path.join(run, "keeper", "state.json")))
-    assert state["gap_spare"] == {"gap1": "train"}
-    # the running spare trainer is not ended as an unneeded stand-in while the chains hold their target
-    gap = job(1001, "gap1", part="dgxh100", gpus=4, nodes=1, node="h2")
-    taken = {"dgxh100": {"h1": free(0), "h2": free(0, 184, 1708)}, "dgx": {"d3": free(0)}}   # h2's 4 now ours
-    _, cancel, _ = kp.plan(spec, kp.by_role(spec, jobs + [gap]), taken, state, 1100.0)
-    assert cancel == []
-
-
-# ----------------------------------------------------------------------------
-# chain.sh: successor near the end, daily report, multi-node launch
-# ----------------------------------------------------------------------------
-def _cluster(tmp_path, player, left="4:00", nodes=1):
+def _cluster(tmp_path, player, nodes=None):
     """Fake Slurm commands and python for chain.sh. ``player`` is the bash body of every
-    trainer/player run (``$n`` = runs so far); ``left`` is what squeue reports as time left."""
+    trainer/player run (``$n`` = runs so far). ``nodes`` = [(host, gpus)] for a multi-node job:
+    scontrol reports them and srun runs each step with that many GPUs."""
     import sys
 
+    nodes = nodes or [("dh-node", 1)]
     bin_dir, calls = tmp_path / "bin", tmp_path / "calls"
     bin_dir.mkdir()
-    (bin_dir / "squeue").write_text(
+    (bin_dir / "squeue").write_text('#!/bin/bash\ncase "$*" in *"-o %e"*) echo 2026-12-18T16:00:00 ;; esac\n')
+    for cmd in ("sbatch", "scancel"):
+        (bin_dir / cmd).write_text(f'#!/bin/bash\necho "{cmd} $*" >> {calls}\necho "Submitted batch job 999"\n')
+    (bin_dir / "nvidia-smi").write_text("#!/bin/bash\necho 'NVIDIA H100 80GB HBM3, 81559 MiB'\n")
+    detail = "".join(f"   Nodes={h} CPU_IDs=0-7 Mem=1000 GRES=gpu:h100:{g}(IDX:0-{g - 1})\\n" for h, g in nodes)
+    (bin_dir / "scontrol").write_text(
         "#!/bin/bash\n"
-        f'case "$*" in *"%L"*) echo {left} ;; *"-o %e"*) echo 2026-12-03T13:00:00 ;; *"-t PD"*) ;; '
-        '*"-t R"*) echo "wwc-t-x gres/gpu:8" ;; esac\n')
-    (bin_dir / "sbatch").write_text(f"#!/bin/bash\necho \"sbatch $*\" >> {calls}\necho 'Submitted batch job 900'\n")
-    (bin_dir / "scancel").write_text(f"#!/bin/bash\necho \"scancel $*\" >> {calls}\n")
-    (bin_dir / "sacct").write_text("#!/bin/bash\necho ''\n")
-    (bin_dir / "nvidia-smi").write_text("#!/bin/bash\necho 'Tesla V100-SXM2-32GB, 32768 MiB'\n")
-    # srun: run the task once per node, all at once, with the env Slurm sets for each task
+        f'case "$*" in "show job -d"*) printf "JobId=500\\n{detail}" ;; "show hostnames"*) echo "$3" ;; esac\n')
+    # srun: one step on --nodelist with --gres=gpu:N GPUs (CUDA_VISIBLE_DEVICES 0..N-1), like Slurm
     (bin_dir / "srun").write_text(
         "#!/bin/bash\n"
         f'echo "srun $*" >> {calls}\n'
-        'while [ "${1#-}" != "$1" ]; do shift; done\n'
-        f'for i in $(seq 0 $(( {nodes} - 1 ))); do SLURM_NODEID=$i CUDA_VISIBLE_DEVICES=0,1 "$@" & done; wait\n')
+        'host=""; g=1; while [ "${1#-}" != "$1" ]; do case "$1" in --nodelist=*) host="${1#*=}";; '
+        '--gres=gpu:*) g="${1##*:}";; esac; shift; done\n'
+        'devs=$(seq -s, 0 $((g - 1))); SLURM_STEP_HOST="$host" CUDA_VISIBLE_DEVICES="$devs" "$@"\n')
     (bin_dir / "python").write_text(
         "#!/bin/bash\n"
-        f'if [ "$1" = -m ] && [ "$2" = training.werewolf_rl.report ]; then echo "report $*" >> {calls}; exit 0; fi\n'
         f'[ "$1" = -m ] && exec {sys.executable} "$@"\n'
         'if [ "$1" = -c ]; then case "$2" in *__version__*) echo fake;; esac; exit 0; fi\n'
         f"n=$(( $(cat {tmp_path}/runs 2>/dev/null || echo 0) + 1 )); echo $n > {tmp_path}/runs\n"
-        f'echo "slot=$CHAIN_SLOT node=${{SLURM_NODEID:-0}} script=$1" >> {tmp_path}/slots\n'
+        f'echo "slot=$CHAIN_SLOT host=${{SLURM_STEP_HOST:-batch}} script=$(basename $1)" >> {tmp_path}/slots\n'
         f"{player}\n")
     for f in bin_dir.iterdir():
         f.chmod(0o755)
     run = tmp_path / "run"
     (run / "chain").mkdir(parents=True)
     env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", REPO=REPO, RUN_DIR=str(run), RUN_NAME="t",
-               CHAIN_SCRIPT="/x/main.sbatch", CHAIN_DEPTH="0", SLURM_JOB_ID="500", SLURM_JOB_PARTITION="dgx",
-               CUDA_VISIBLE_DEVICES="0", CHAIN_POLL="0.2", CHAIN_RESTART_DELAY="0", SUCCESSOR_POLL="0.2",
-               GROW_POLL="1000", CHECKPOINT_DIR="c", HYPERPARAMETERS="h", MODEL_PATH="m")
+               SLURM_JOB_ID="500", SLURM_JOB_PARTITION="dgxh100", SLURM_JOB_NAME="wwc-t-main",
+               CUDA_VISIBLE_DEVICES="0", CHAIN_POLL="0.2", CHAIN_RESTART_DELAY="0", REPORT_POLL="1000",
+               CHECKPOINT_DIR="c", HYPERPARAMETERS="h", MODEL_PATH="m", JOB_TRAIN_TOTAL="2")
+    for k in ("HOLD_ON_FAILURE", "TRAIN_GPUS", "CHAIN_SLOT_BASE", "SLURM_JOB_NUM_NODES"):
+        env.pop(k, None)
     return run, calls, env
 
 
-def _job(env, role, timeout=60):
-    script = (f"export CHAIN_ROLE={role} SLURM_JOB_NAME=wwc-t-{role}\n"
-              f"source {CHAIN_SH}\nchain_start\necho RETURNED\n")
+def _job(env, timeout=60):
+    script = f"export CHAIN_ROLE=main\nsource {CHAIN_SH}\nchain_start\necho RETURNED\n"
     return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=timeout)
 
 
-def test_job_submits_its_successor_near_the_end_and_sends_the_daily_report(tmp_path):
-    run, calls, env = _cluster(
-        tmp_path, f'while ! grep -q PREV_JOB {tmp_path}/calls 2>/dev/null; do /bin/sleep 0.2; done; '
-                  'touch "$RUN_DIR/STOP"; exit 0', left="4:00")
-    env["DAILY_REPORT_ROLE"] = "trainers"
-    out = _job(env, "trainers")
-    assert out.returncode == 0, out.stdout + out.stderr
+def test_a_job_never_submits_and_a_crash_loop_ends_it(tmp_path):
+    run, calls, env = _cluster(tmp_path, "exit 2")                       # every run crashes at once
+    out = _job(env)
+    assert out.returncode != 0 and "RETURNED" not in out.stdout
     log = calls.read_text()
-    sb = [line for line in log.splitlines() if line.startswith("sbatch")]
-    assert len(sb) == 1 and "--export=ALL,PREV_JOB=500" in sb[0] and "--dependency" not in sb[0]
-    assert "--job-name=wwc-t-trainers" in sb[0] and "submitted its successor" in out.stdout
-    assert "report -m training.werewolf_rl.report daily" in log and "--if_due" in log    # catch-up at start
-    assert sum("daily --run_dir" in line and "--if_due" not in line for line in log.splitlines()) == 1
+    assert "sbatch" not in log                                           # never submits a job
+    assert "scancel 500" in log and "crashed 3 times in a row" in out.stdout
+    assert "The job ends and frees its GPUs" in out.stdout and "idle, GPUs kept" not in out.stdout
+    assert (tmp_path / "runs").read_text().strip() == "3"
+    crashes = [json.loads(x) for x in (run / "chain" / "crashes.jsonl").read_text().splitlines()]
+    assert len(crashes) == 3 and crashes[0]["job"] == "500" and crashes[0]["rc"] == 2     # for attention.py
 
 
-def test_no_successor_while_plenty_of_time_is_left(tmp_path):
-    run, calls, env = _cluster(tmp_path, '/bin/sleep 1.5; touch "$RUN_DIR/STOP"; exit 0', left="20:00:00")
-    out = _job(env, "players")
+def test_a_healthy_job_runs_until_stop_without_any_slurm_submission(tmp_path):
+    run, calls, env = _cluster(tmp_path, '/bin/sleep 0.5; touch "$RUN_DIR/STOP"; exit 0')
+    out = _job(env)
     assert out.returncode == 0, out.stdout + out.stderr
     assert not calls.exists() or "sbatch" not in calls.read_text()
+    assert "job 500 started with 1x NVIDIA H100 80GB HBM3 81559 MiB" in out.stdout
 
 
-def test_multi_node_job_runs_every_node_with_unique_slots(tmp_path):
-    run, calls, env = _cluster(
-        tmp_path, f'[ "$(wc -l < {tmp_path}/slots)" -ge 4 ] && touch "$RUN_DIR/STOP"; /bin/sleep 0.3; exit 0',
-        left="20:00:00", nodes=2)
-    env.update(SLURM_JOB_NUM_NODES="2", SLURM_GPUS_ON_NODE="2", SLURM_JOB_NODELIST="dh-dgx1-[1-2]",
-               SLURM_CPUS_PER_TASK="8", TRAIN_GPUS_players="0", CUDA_VISIBLE_DEVICES="0,1")
-    out = _job(env, "players")
+def test_multi_node_job_runs_one_step_per_node_with_its_own_gpus(tmp_path):
+    nodes = [("dh-dgxh100-1", 2), ("dh-dgxh100-2", 1)]
+    run, calls, env = _cluster(tmp_path, f'[ "$(wc -l < {tmp_path}/slots)" -ge 3 ] && touch "$RUN_DIR/STOP"; '
+                                         '/bin/sleep 0.5; exit 0', nodes=nodes)
+    env.update(SLURM_JOB_NUM_NODES="2", SLURM_JOB_NODELIST="dh-dgxh100-[1-2]", SLURM_GPUS="3",
+               CUDA_VISIBLE_DEVICES="0,1")
+    out = _job(env)
     assert out.returncode == 0, out.stdout + out.stderr
     slots = sorted(set((tmp_path / "slots").read_text().split("\n")) - {""})
-    assert slots == [f"slot={s} node={s // 2} script=scripts/training/werewolf_continuous/player.py" for s in range(4)]
-    assert "srun --nodes=2 --ntasks=2 --ntasks-per-node=1 --cpus-per-task=8 --gres=gpu:2 --overlap" in calls.read_text()
-    logs = sorted(os.listdir(run / "logs"))
-    assert logs == [f"players_500_play{s}.log" for s in range(4)]
-    assert "got 4x Tesla V100-SXM2-32GB 32768 MiB on 2 nodes dh-dgx1-[1-2]" in out.stdout
+    assert slots == ["slot=0 host=dh-dgxh100-1 script=trainer.py", "slot=1 host=dh-dgxh100-1 script=trainer.py",
+                     "slot=2 host=dh-dgxh100-2 script=player.py"]
+    log = calls.read_text()
+    assert "--nodelist=dh-dgxh100-1 --gres=gpu:2 --cpus-per-task=8 --mem=96G --overlap" in log
+    assert "--nodelist=dh-dgxh100-2 --gres=gpu:1 --cpus-per-task=4 --mem=48G --overlap" in log and "sbatch" not in log
+    assert sorted(n for n in os.listdir(run / "logs") if n.startswith("main_")) == [
+        "main_500_play2.log", "main_500_train0.log", "main_500_train1.log"]
+
+
+# ----------------------------------------------------------------------------
+# next_job.py: the only submitter
+# ----------------------------------------------------------------------------
+def test_plan_takes_every_free_gpu_of_one_partition():
+    h = {"h1": free(8, 224, 1900), "h2": free(4, 192, 1900)}
+    p = nj.plan(h, {"d1": free(8)})
+    assert p["mode"] == "now" and p["partition"] == "dgxh100" and p["gpus"] == 12 and p["trainers"] == 2
+    assert p["nodes"] == {"h1": 8, "h2": 4}
+    p = nj.plan({"h1": free(2, 224, 1900)}, {"d1": free(8), "d2": free(3), "d3": free(0)})
+    assert p["partition"] == "dgx" and p["gpus"] == 11 and p["trainers"] == 4 and p["nodes"] == {"d1": 8, "d2": 3}
+    p = nj.plan({"h1": free(8, 8, 1900)}, {"d1": free(8, 80, 100)})       # CPUs / memory limit GPUs
+    assert p["mode"] == "queue" and p["gpus"] == 3 and p["trainers"] == 2 and p["partition"] == "dgxh100"
+    assert nj.plan({"h1": free(3, 224, 1900)}, {})["trainers"] == 2         # 2 train + 1 play
+    argv = nj.sbatch_argv(nj.plan(h, {}), "run6", "/x/main.sbatch")
+    assert argv[:7] == ["--partition=dgxh100", "--ntasks-per-node=1", "--gpus=12", "--cpus-per-gpu=4",
+                        "--mem-per-gpu=48G", "--time=1-00:00:00", "--job-name=wwc-run6-main"]
+    assert "--nodes=2" in argv and "--nodelist=h1,h2" in argv and not any("dependency" in a for a in argv)
+    assert "--nodes=1-2" in nj.sbatch_argv(nj.plan({}, {}), "run6", "/x/main.sbatch")
+
+
+def _submit_env(tmp_path, monkeypatch, jobs, h100, v100):
+    spec = run6_spec(tmp_path)
+    run = spec["run_dir"]
+    sent, sbatch = [], []
+    monkeypatch.setattr(nj, "run_jobs", lambda run_name: list(jobs))
+    monkeypatch.setattr(nj.cont, "node_resources", lambda part: h100 if part == "dgxh100" else v100)
+    monkeypatch.setattr(nj.time, "sleep", lambda s: None)
+    monkeypatch.setattr("training.werewolf_rl.notify.notify",
+                        lambda ev, msg, run_dir=None, force=False, **kw: sent.append((ev, msg)) or True)
+
+    class R:
+        stdout, stderr = "Submitted batch job 777\n", ""
+
+    def fake_run(argv, **kw):
+        sbatch.append((argv, kw["env"]))
+        jobs.append({"id": "777", "state": "PENDING" if not h100 else "RUNNING", "partition": "dgxh100",
+                     "nodes": "", "end": 1_900_000_000, "start": 1_800_000_000, "reason": "Resources"})
+        return R()
+
+    monkeypatch.setattr(nj.subprocess, "run", fake_run)
+    return run, sent, sbatch
+
+
+def test_submit_only_when_the_run_has_no_job(tmp_path, monkeypatch):
+    busy = [{"id": "5", "state": "RUNNING", "partition": "dgxh100", "nodes": "h1", "end": 123, "start": None,
+             "reason": "None"}]
+    run, sent, sbatch = _submit_env(tmp_path, monkeypatch, busy, {"h1": free(8, 224, 1900)}, {})
+    out = nj.submit(run, send_daily=False)
+    assert out["STATE"] == "RUNNING" and out["JOB"] == "5" and out["END_EPOCH"] == 123 and sbatch == []
+    run, sent, sbatch = _submit_env(tmp_path / "b", monkeypatch, [], {"h1": free(8, 224, 1900)}, {})
+    open(os.path.join(run, "STOP"), "w").close()
+    assert nj.submit(run, send_daily=False)["STATE"] == "STOPPED" and sbatch == []
+
+
+def test_submit_takes_the_free_h100s_and_says_so(tmp_path, monkeypatch):
+    run, sent, sbatch = _submit_env(tmp_path, monkeypatch, [], {"h1": free(8, 224, 1900), "h2": free(4, 192, 1900)},
+                                    {"d1": free(8)})
+    out = nj.submit(run, send_daily=False)
+    assert out["STATE"] == "SUBMITTED" and out["JOB"] == "777" and out["GPUS"] == 12
+    argv, env = sbatch[0]
+    assert argv[0] == "sbatch" and "--gpus=12" in argv and "--nodelist=h1,h2" in argv
+    assert env["JOB_TRAIN_TOTAL"] == "2" and env["CHAIN_ROLE"] == "main" and env["HOLD_ON_FAILURE"] == "0"
+    assert sent and "submitted job 777, 12xH100 on h1 (8), h2 (4): 2 train, 10 play, for 24 h" in sent[-1][1]
+    assert "submitted job 777" in open(os.path.join(run, "chain", "next_job.log")).read()
+
+
+def test_submit_queues_three_h100s_when_nothing_is_free(tmp_path, monkeypatch):
+    run, sent, sbatch = _submit_env(tmp_path, monkeypatch, [], {}, {})
+    out = nj.submit(run, send_daily=False)
+    assert out["STATE"] == "QUEUED" and out["START_EPOCH"] == 1_800_000_000
+    assert "--gpus=3" in sbatch[0][0] and "--nodes=1-2" in sbatch[0][0]
+    assert "queued job 777" in sent[-1][1] and "estimated start" in sent[-1][1]
 
 
 # ----------------------------------------------------------------------------
@@ -255,12 +287,15 @@ def _metrics_run(tmp_path, now, steps=30, ref=True):
         t = now - 7200 + i * (7200 / steps)
         late = t > now - 3600
         rows.append({"step": i + 1, "policy_version": i, "games": 16, "village_win_rate": 0.6 if late else 0.5,
+                     "werewolf_win_rate": 0.4 if late else 0.5, "mean_round_reward_per_turn": 0.002,
                      "mean_days": 2.4, "mean_speak_rate": 0.4, "step_seconds": 240, "logp_mismatch_max": 0.3,
                      "critic": {"loss": 0.2},
-                     "by_role": {"Villager": {"win_rate": 0.6, "s_vote": -0.2, "s_suspicion": 0.4,
-                                              "ev_round": 0.3, "ev_game": 0.1},
-                                 "Werewolf": {"win_rate": 0.4, "s_vote": 0.7, "s_suspicion": 0.1}},
+                     "by_role": {"Villager": {"win_rate": 0.6, "s_vote": -0.2, "s_suspicion": 0.4, "r_round": 0.1,
+                                              "s_win": 0.2, "ev_round": 0.3, "ev_game": 0.1},
+                                 "Werewolf": {"win_rate": 0.4, "s_vote": 0.7, "s_suspicion": 0.1, "r_round": -0.05}},
                      "language": {"overlap_rate": 0.25 if late else 0.3, "mean_utterance_words": 6.0,
+                                  "interruption_rate": 0.031, "interruptions_per_day": 0.9,
+                                  "utterances_per_day": 14.0, "speaking_gini": 0.45,
                                   "filler_share": 0.05, "distinct_2": 0.8},
                      "epochs": [{"kl_text": 0.05 if late else 0.04, "ppo_loss": -0.01, "conv_loss": 0.2,
                                  "ppo_clip_frac": 0.004, "grad_norm": 0.3, "bands": {"band_overlap": 0.1}}]})
@@ -272,43 +307,78 @@ def _metrics_run(tmp_path, now, steps=30, ref=True):
     if ref:
         os.makedirs(cont.reference_dir(run), exist_ok=True)
         for i in range(2):
-            open(os.path.join(cont.reference_dir(run), f"v000000_h_g_{i}.pt"), "w").close()
+            path = os.path.join(cont.reference_dir(run), f"v000000_h_g_{i}.pt")
+            open(path, "w").close()
+            os.utime(path, (now - 7300, now - 7300))                 # played before training began
         cont.atomic_write_json(os.path.join(run, "reference", "sft_summary.json"), {
-            "count": 2, "games": 2, "village_win_rate": 0.5, "mean_days": 2.5,
-            "language": {"overlap_rate": 0.45, "mean_utterance_words": 12.1},
-            "by_role": {"Villager": {"win_rate": 0.5, "s_vote": -0.33, "s_suspicion": 0.3}}})
+            "count": 2, "games": 2, "village_win_rate": 0.5, "werewolf_win_rate": 0.5, "mean_days": 2.5,
+            "language": {"overlap_rate": 0.45, "mean_utterance_words": 12.1, "interruptions_per_day": 0.5,
+                         "interruption_rate": 0.02, "utterances_per_day": 11.0, "speaking_gini": 0.3},
+            "by_role": {"Villager": {"win_rate": 0.5, "s_vote": -0.33, "s_suspicion": 0.3, "r_round": 0.05}}})
     return run
 
 
-def test_hourly_block_has_training_games_and_talk_with_sft_and_human_bands(tmp_path):
+def test_hourly_report_has_every_agreed_section_and_two_small_graphs(tmp_path, monkeypatch):
     now = time.time()
     run = _metrics_run(tmp_path, now)
-    lines = rr.hourly_block(run, now)
-    text = "\n".join(lines)
-    assert "Training (last h): 14 steps v16->v29" in text or "Training (last h): 15 steps v15->v29" in text
-    assert "KL text 0.040->0.050" in text and "PPO -0.010 conv 0.200" in text
-    assert "Village win 50%->60% [SFT 50%]" in text or "Village win 51%->60% [SFT 50%]" in text
-    assert "Vill->wolf 40% [SFT 34%]" in text and "Wolf->not partner 85%" in text
-    assert "overlap 0.25 [SFT 0.45 | h <=0.185]" in text and "outside the human band: overlap" in text
-    assert len(text) < 2500
+    monkeypatch.setattr(rr, "_job_gpus", lambda jid: 12)
+    monkeypatch.setattr(rr, "_workers", lambda run_dir, jid: (2, 9))
+    job = {"id": "4567", "state": "RUNNING", "partition": "dgxh100", "nodes": "dh-dgxh100-[1-2]",
+           "end": now + 3600 * 17 + 30, "start": now - 7 * 3600, "reason": "None"}
+    rep = rr.build("hourly", run, now, job=job)
+    text = rep["text"]
+    assert text.splitlines()[0].startswith("Werewolf RL rep hourly ") and text.splitlines()[0].endswith(": OK")
+    assert "Job 4567: 12xH100 on dh-dgxh100-[1-2], 2 training + 9 playing (1 not working), 17h00m left" in text
+    assert "Step at: 30 (policy v29); +15 steps in the last hour" in text or \
+        "Step at: 30 (policy v29); +14 steps in the last hour" in text
+    assert "Games total: 480 played and trained on (+" in text and "SFT reference 2/2" in text
+    assert "Win rate (last hour): Village 60% [SFT 50%] (Villager, Seer), Werewolves 40% [SFT 50%] (Werewolf)" in text
+    assert "Rewards (last hour; graph below):" in text
+    assert " round reward per ballot: Villager +0.10 [SFT +0.05], Werewolf -0.05" in text
+    assert " vote accuracy: Villager 40% [SFT 34%], Werewolf 85%" in text
+    assert "Losses (last hour; graph below): PPO -0.0100, conversation 0.2000, critic 0.2000" in text
+    assert "LLM judge: not set up yet" in text                       # written, but switched off
+    assert "  interruptions: 0.9 per day, 3.1% of utterances [SFT 0.5, 2.0% | human <=6.8%]" in text
+    assert "length: 14.0 utterances per day, 6.0 words each, 2.40 days per game [SFT 11.0, 12.1, 2.50" in text
+    assert " !fairness: talk Gini 0.45" in text and "game balance: Village wins 60% vs SFT 50%" in text
+    assert len(text) < rr.MAX_CHARS
+    assert [w for _, w in rep["graphs"]] and all("graph (last 24 h, last hour shaded)" in c for _, c in rep["graphs"])
+    sizes = [os.path.getsize(p) for p, _ in rep["graphs"]]
+    assert len(sizes) == 2 and all(5_000 < n < 200_000 for n in sizes)  # small palette PNGs (ntfy.sh: 2 MB max)
 
 
-def test_daily_report_three_messages_saved_and_state(tmp_path):
+def test_hourly_report_flags_a_stalled_job_and_alerts_once(tmp_path, monkeypatch):
+    now = time.time()
+    run = _metrics_run(tmp_path, now - 3 * 3600)                     # last step ~3 h ago
+    monkeypatch.setattr(rr, "_job_gpus", lambda jid: 3)
+    monkeypatch.setattr(rr, "_workers", lambda run_dir, jid: (2, 1))
+    job = {"id": "9", "state": "RUNNING", "partition": "dgxh100", "nodes": "n", "end": now + 3600,
+           "start": now - 23 * 3600, "reason": "None"}
+    sent = []
+    send = lambda ev, msg, run_dir, force: sent.append((ev, msg)) or True  # noqa: E731
+    for t in (now, now + 3600):
+        rep = rr.build("hourly", run, t, job=job, graphs=False)
+        assert "NEEDS ATTENTION" in rep["text"].splitlines()[0]
+        assert rep["text"].splitlines()[1].startswith(" ! stalled: no training step for ")
+        rr.deliver(rep, run, send)
+    assert [e for e, _ in sent] == ["report", "attention", "report"]  # the separate alert only once
+    assert "Werewolf RL rep needs attention: stalled" in sent[1][1]
+
+
+def test_daily_report_one_message_two_graphs_saved_and_state(tmp_path):
     now = time.time()
     run = _metrics_run(tmp_path, now)
     assert rr.due(run, now + 26 * 3600) and not rr.due(run, now)
-    sent = []
-    msgs = rr.send_daily(run, now, send=lambda ev, msg, run_dir, force: sent.append((ev, msg, force)) or True)
-    assert [t for t, _ in msgs] == ["Werewolf RL rep daily 1/3: games vs SFT", "Werewolf RL rep daily 2/3: conversation",
-                                    "Werewolf RL rep daily 3/3: training health"]
-    games, talk, health = (b for _, b in msgs)
-    assert "30 steps (v0->v29), 480 games trained on" in games and "Village win: 55% (50%->" in games
-    assert "[SFT 50%, p=" in games and "Villager: win 60%; votes on the other team 40%" in games
-    assert "[SFT win 50%, votes 34%, susp 0.30]" in games
-    assert "! overlap: 0.27" in talk and "[SFT 0.450 | <=0.185]" in talk and "  words/utt: 6.0" in talk
-    assert "KL to SFT, text: 0.04" in health and "band_overlap 0.100" in health
-    assert "critic explained variance, round/game: Villager 0.30/0.10" in health
-    assert all(len(b) <= rr.MAX_CHARS for _, b in msgs) and len(sent) == 3 and all(f for *_, f in sent)
+    sent, files = [], []
+    msgs = rr.send_daily(run, now, send=lambda ev, msg, run_dir, force: sent.append((ev, msg, force)) or True,
+                         send_file=lambda ev, path, caption, run_dir: files.append((ev, path, caption)) or True)
+    assert len(msgs) == 1 and msgs[0][0].startswith("Werewolf RL rep daily report (")
+    text = msgs[0][1]
+    assert "Step at: 30 (policy v29); +30 steps in this period" in text and "+480 in this period" in text
+    assert "Win rate (this period): Village 55% [SFT 50%]" in text and "LLM judge: not set up yet" in text
+    assert [e for e, *_ in sent] == ["report"] and sent[0][2] is True
+    assert [e for e, *_ in files] == ["graph", "graph"] and "whole run, this period shaded" in files[0][2]
     assert json.load(open(os.path.join(run, "reports", "daily_state.json")))["last_t"] == now
-    assert any(n.startswith("daily_") and n.endswith(".md") for n in os.listdir(os.path.join(run, "reports")))
+    md = [n for n in os.listdir(os.path.join(run, "reports")) if n.startswith("daily_") and n.endswith(".md")]
+    assert md and "graphs/daily_" in open(os.path.join(run, "reports", md[0])).read()
     assert not rr.due(run, now + 3600)                               # covered until the next day

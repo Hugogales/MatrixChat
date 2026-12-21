@@ -382,3 +382,39 @@ def test_daily_report_one_message_two_graphs_saved_and_state(tmp_path):
     md = [n for n in os.listdir(os.path.join(run, "reports")) if n.startswith("daily_") and n.endswith(".md")]
     assert md and "graphs/daily_" in open(os.path.join(run, "reports", md[0])).read()
     assert not rr.due(run, now + 3600)                               # covered until the next day
+
+
+# ----------------------------------------------------------------------------
+# the H100 nodes run python 3.10, the login node (and these tests) 3.12
+# ----------------------------------------------------------------------------
+def _py312_only_fstrings(source):
+    """Lines whose f-string reuses its own quotes or has a backslash inside {...} (3.12+ syntax)."""
+    import io
+    import tokenize
+
+    bad, stack = set(), []
+    for t in tokenize.generate_tokens(io.StringIO(source).readline):
+        kind = tokenize.tok_name[t.type]
+        if kind in ("STRING", "FSTRING_START") and stack:
+            body = t.string.lstrip("rRbBuUfF")
+            quote = body[:3] if body[:3] in ('"""', "'''") else body[:1]
+            if quote in stack or "\\" in t.string:
+                bad.add(t.start[0])
+        if kind == "FSTRING_START":
+            stack.append(t.string.lstrip("rRbBuUfF"))
+        elif kind == "FSTRING_END":
+            stack.pop()
+    return sorted(bad)
+
+
+def test_job_code_parses_on_the_nodes_python_310():
+    import glob
+    import sys
+
+    if sys.version_info < (3, 12):
+        pytest.skip("older pythons reject this syntax by themselves")
+    assert _py312_only_fstrings("""x = f'{c['a']}'\n""") == [1] and _py312_only_fstrings("""x = f'{c["a"]}'\n""") == []
+    files = glob.glob(os.path.join(REPO, "training", "werewolf_rl", "*.py")) + \
+        glob.glob(os.path.join(REPO, "scripts", "training", "werewolf_continuous", "*.py"))
+    assert len(files) > 10
+    assert {f: b for f in files if (b := _py312_only_fstrings(open(f).read()))} == {}

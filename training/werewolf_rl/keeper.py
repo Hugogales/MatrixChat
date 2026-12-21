@@ -1025,7 +1025,11 @@ def main(argv=None):
             "cpus_per_gpu": a.cpus_per_gpu, "mem_per_gpu_gb": a.mem_per_gpu_gb, "extra_sbatch": a.extra_sbatch,
             "report_minutes": a.report_minutes, "time_min": a.time_min, "extra_partitions": a.extra_partitions,
             "env": env})
-        print(f"chains: {', '.join(f'{c['role']}={c['gpus']}x{c['partition']}' + (f' ({c['nodes']} nodes)' if c.get('nodes', 1) > 1 else '') for c in spec['chains'])}; "
+        # No same-quote nesting in f-strings: the H100 nodes' python is 3.10 (only 3.12+ allows it).
+        chains = ", ".join("{}={}x{}".format(c["role"], c["gpus"], c["partition"])
+                           + (" ({} nodes)".format(c["nodes"]) if c.get("nodes", 1) > 1 else "")
+                           for c in spec["chains"])
+        print(f"chains: {chains}; "
               f"depth {spec['depth']}; job cap {spec['job_cap']}; gap slots {len(gap_roles(spec))} "
               f"on {','.join(spec['gap_partitions'])}")
     elif a.cmd in ("tick", "install-cron") and os.environ.get("WEREWOLF_ALLOW_KEEPER_TICK") != "1":

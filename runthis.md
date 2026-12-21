@@ -137,8 +137,9 @@ Phone alerts use `~/.config/werewolf_rl/notify.env` (ntfy), the same as before.
 
 ## 3. One-time setup on the Windows PC
 
-The PC must **stay logged in and unlocked** (the screen may turn off), because the runner clicks
-GlobalProtect and the sign-in window.
+The PC must **stay logged in and unlocked**, because the runner clicks GlobalProtect and the
+sign-in window. Once a minute the runner moves the mouse one pixel and back, so the screen doesn't
+turn off.
 
 1. **Copy the folder** `scripts/windows/werewolf_runner/` from the repo to the PC, for example to
    `C:\werewolf_runner\`. Use `git clone`/`git pull` of the repo, or copy the `.ps1` files and `.env.example`.
@@ -177,7 +178,11 @@ GlobalProtect and the sign-in window.
    * Remove it with `Unregister-ScheduledTask -TaskName WerewolfRunner -Confirm:$false`.
    * See whether it's running with `Get-ScheduledTask WerewolfRunner`.
 
+**After updating `WerewolfRunner.ps1`,** restart it: Ctrl+C and run it again, or, if it's installed,
+`Stop-ScheduledTask WerewolfRunner; Start-ScheduledTask WerewolfRunner`. The job on Rosie isn't affected.
+
 **What the runner does, in a loop:**
+* **Screen:** move the mouse one pixel and back once a minute, also while waiting to retry the VPN.
 * **VPN:**
   * if Rosie isn't reachable, connect as above;
   * **23 h 55 min after each connect**, end GlobalProtect (`PanGPA.exe`), start it again and sign in.

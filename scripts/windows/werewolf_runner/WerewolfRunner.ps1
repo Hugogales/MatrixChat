@@ -20,7 +20,8 @@
      running job it checks right after the job's end time, so the next job goes in within 5 min.
 
   Logs and screenshots of failed sign-in steps go to LOG_DIR (default .\logs).
-  The desktop must stay logged in and unlocked: clicks and keystrokes need it.
+  The desktop must stay logged in and unlocked: clicks and keystrokes need it. Once a minute the
+  script moves the mouse one pixel and back, so the screen doesn't turn off.
 #>
 
 $ErrorActionPreference = "Stop"
@@ -97,6 +98,32 @@ function Click-At([int]$X, [int]$Y) {
     Start-Sleep -Milliseconds 150
     [WRNative]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)   # left down
     [WRNative]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)   # left up
+}
+
+# Once a minute: move the mouse one pixel and back, so Windows never sees the PC as idle and the
+# screen stays on. It has to be a mouse_event move: SetCursorPos alone doesn't count as input.
+$Script:LastMouseMove = [datetime]::MinValue
+function Keep-ScreenOn {
+    if (((Get-Date) - $Script:LastMouseMove).TotalSeconds -lt 55) { return }
+    $Script:LastMouseMove = Get-Date
+    try {
+        $p = [System.Windows.Forms.Cursor]::Position
+        [WRNative]::mouse_event(0x0001, 1, 0, 0, [UIntPtr]::Zero)                    # 1 px right
+        Start-Sleep -Milliseconds 50
+        [WRNative]::mouse_event(0x0001, [uint32]::MaxValue, 0, 0, [UIntPtr]::Zero)   # 1 px left (-1)
+        [void][WRNative]::SetCursorPos($p.X, $p.Y)                                   # exactly where it was
+    } catch { Write-Log "mouse move failed: $_" }
+}
+
+# Sleep, still moving the mouse once a minute.
+function Wait-Awake([int]$Seconds) {
+    $until = (Get-Date).AddSeconds($Seconds)
+    while ($true) {
+        Keep-ScreenOn
+        $left = ($until - (Get-Date)).TotalSeconds
+        if ($left -le 0) { return }
+        Start-Sleep -Milliseconds ([int](1000 * [math]::Min(15, $left)) + 1)
+    }
 }
 
 function Click-Element($El) {
@@ -343,7 +370,7 @@ function Ensure-Vpn {
     $wait = [math]::Min(30, 2 * $Script:VpnBackoff)
     Write-Log "VPN: connect failed; trying again in $wait min"
     $Script:VpnBackoff = $wait
-    Start-Sleep -Seconds (60 * $wait)
+    Wait-Awake (60 * $wait)
     return $false
 }
 
@@ -437,5 +464,5 @@ while ($true) {
         Close-Rosie
         $NextCheck = Next-CheckAfter $CheckMin $CheckMax
     }
-    Start-Sleep -Seconds 30
+    Wait-Awake 30
 }

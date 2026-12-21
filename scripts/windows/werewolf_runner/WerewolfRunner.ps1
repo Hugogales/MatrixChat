@@ -8,11 +8,13 @@
   Rosie QOS "chain" allows one job at a time. Nothing on Rosie queues or re-submits jobs; this
   script is the automated submitter (the admins know it is automated):
 
-  1. VPN. If Rosie is not reachable, it starts GlobalProtect (GP_SHORTCUT), clicks "Connect",
-     clicks the e-mail field of the Microsoft sign-in window, picks the autofilled account below
-     it, types VPN_PIN into the PIN prompt and presses Enter, then waits for Rosie. Every
-     VPN_RESTART_MINUTES (23 h 55 min) after a successful connect it ends GlobalProtect
-     (PanGPA.exe) and does the same again.
+  1. VPN. If Rosie is not reachable, it shuts GlobalProtect down completely (the app PanGPA.exe
+     and its service PanGPS.exe), starts it again (GP_SHORTCUT), clicks "Connect", clicks the
+     e-mail field of the Microsoft sign-in window, picks the autofilled account below it, types
+     VPN_PIN into the PIN prompt and presses Enter, then waits for Rosie. It does the same
+     VPN_RESTART_MINUTES (23 h 20 min) after each successful connect, before GlobalProtect's own
+     "will deactivate in 30 min" popup. Only an administrator may stop the service, so that part
+     is the elevated task WerewolfRunnerStopGP (see Install-WerewolfRunner.ps1).
   2. Rosie. One Posh-SSH session (password from .env), reconnected when it drops. It runs
        scripts/training/werewolf_continuous/next_job.sh RUN_NAME --status
      and, when the run has no job, next_job.sh RUN_NAME (which sends the daily report and submits
@@ -55,7 +57,7 @@ $VpnPin      = Get-Setting "VPN_PIN"
 $GpShortcut  = Get-Setting "GP_SHORTCUT" "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Palo Alto Networks\GlobalProtect\GlobalProtect.lnk"
 $RunName     = Get-Setting "RUN_NAME" "run6"
 $RemoteRepo  = Get-Setting "REMOTE_REPO" "~/MatrixChat"
-$VpnRestartMinutes = [int](Get-Setting "VPN_RESTART_MINUTES" "1435")
+$VpnRestartMinutes = [int](Get-Setting "VPN_RESTART_MINUTES" "1400")
 $CheckMin    = [math]::Max(5, [int](Get-Setting "CHECK_MIN_MINUTES" "5"))
 $CheckMax    = [math]::Max($CheckMin, [int](Get-Setting "CHECK_MAX_MINUTES" "15"))
 $LogDir      = Get-Setting "LOG_DIR" (Join-Path $Here "logs")
@@ -126,7 +128,15 @@ function Wait-Awake([int]$Seconds) {
     }
 }
 
+# False for hidden and minimized elements. A hidden one has the "empty" rectangle (X = infinity,
+# width = -infinity), whose centre is NaN; a minimized window sits at -32000,-32000.
+function Test-Clickable($El) {
+    try { $r = $El.Current.BoundingRectangle } catch { return $false }
+    return ((-not $r.IsEmpty) -and $r.Width -gt 0 -and $r.Height -gt 0 -and $r.X -gt -30000 -and $r.Y -gt -30000)
+}
+
 function Click-Element($El) {
+    if (-not (Test-Clickable $El)) { throw "cannot click '$($El.Current.Name)': it is hidden or minimized" }
     $r = $El.Current.BoundingRectangle
     Click-At ([int]($r.X + $r.Width / 2)) ([int]($r.Y + $r.Height / 2))
 }
@@ -144,15 +154,17 @@ function Save-Screenshot([string]$Step) {
     } catch { Write-Log "screenshot failed: $_" }
 }
 
-# A top-level window whose name matches $Pattern (and not $Exclude), waiting up to $Seconds.
+# A visible top-level window whose name matches $Pattern (and not $Exclude), waiting up to $Seconds.
+# The "Microsoft Edge" at the end of every Edge title is ignored, or any Edge window would pass for
+# the Microsoft sign-in (\W* because Edge puts an invisible character between the two words).
 function Wait-Window([string]$Pattern, [int]$Seconds, [string]$Exclude = "^$") {
     $deadline = (Get-Date).AddSeconds($Seconds)
     do {
         $wins = $AE::RootElement.FindAll($TS::Children, [System.Windows.Automation.Condition]::TrueCondition)
         foreach ($w in $wins) {
             try {
-                $n = $w.Current.Name
-                if ($n -match $Pattern -and $n -notmatch $Exclude) { return $w }
+                $n = $w.Current.Name -replace '(?i)microsoft\W*edge\W*$', ''
+                if ($n -match $Pattern -and $n -notmatch $Exclude -and (Test-Clickable $w)) { return $w }
             } catch {}
         }
         Start-Sleep -Milliseconds 500
@@ -240,7 +252,9 @@ function Find-Descendant($Parent, $ControlType, [string]$NamePattern = "") {
     if ($null -eq $Parent) { return $null }
     $cond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $ControlType)
     foreach ($e in $Parent.FindAll($TS::Descendants, $cond)) {
-        try { if ($NamePattern -eq "" -or $e.Current.Name -match $NamePattern) { return $e } } catch {}
+        try {
+            if (($NamePattern -eq "" -or $e.Current.Name -match $NamePattern) -and (Test-Clickable $e)) { return $e }
+        } catch {}
     }
     return $null
 }
@@ -264,7 +278,33 @@ function Wait-Rosie([int]$Seconds) {
     return $false
 }
 
+# End GlobalProtect completely: the app (PanGPA) and its service (PanGPS). The elevated task
+# WerewolfRunnerStopGP does it and starts the service again, which the app needs to connect.
+function Stop-GlobalProtect {
+    $old = @(Get-Process -Name "PanGPS" -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+    Get-Process -Name "PanGPA" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    try { Start-ScheduledTask -TaskName "WerewolfRunnerStopGP" -ErrorAction Stop }
+    catch {
+        Write-Log "VPN: ended the app only, not the PanGPS service (run Install-WerewolfRunner.ps1 again): $_"
+        Start-Sleep -Seconds 10
+        return
+    }
+    # Done once the service runs under a new process id.
+    $deadline = (Get-Date).AddSeconds(60)
+    do {
+        Start-Sleep -Seconds 1
+        $new = @(Get-Process -Name "PanGPS" -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+        if ($new.Count -gt 0 -and @($new | Where-Object { $old -contains $_ }).Count -eq 0) {
+            Write-Log "VPN: GlobalProtect fully shut down (app and service); service started fresh"
+            Start-Sleep -Seconds 5
+            return
+        }
+    } while ((Get-Date) -lt $deadline)
+    Write-Log "VPN: the PanGPS service did not restart within 60 s; trying to connect anyway"
+}
+
 function Connect-GlobalProtect {
+    Stop-GlobalProtect
     Write-Log "VPN: starting GlobalProtect"
     Start-Process -FilePath $GpShortcut
     $hit = Find-GpConnect 45
@@ -300,7 +340,9 @@ function Connect-GlobalProtect {
         if (Wait-Rosie 30) { Write-Log "VPN: connected without a sign-in"; return $true }
         Write-Log "VPN: no sign-in window"; Save-Screenshot "signin_window"; return $false
     }
+    Write-Log "VPN: sign-in window '$($login.Current.Name)'"
     Start-Sleep -Seconds 3
+    if (-not (Test-Clickable $login)) { Write-Log "VPN: the sign-in window went away"; Save-Screenshot "signin_window"; return $false }
     try { [void][WRNative]::SetForegroundWindow([IntPtr]$login.Current.NativeWindowHandle) } catch {}
     $field = Find-Descendant $login $CT::Edit
     if ($null -ne $field) {
@@ -346,13 +388,6 @@ function Connect-GlobalProtect {
     return $false
 }
 
-function Restart-GlobalProtect {
-    Write-Log "VPN: restarting GlobalProtect ($VpnRestartMinutes min after the last connect)"
-    Get-Process -Name "PanGPA" -ErrorAction SilentlyContinue | Stop-Process -Force
-    Start-Sleep -Seconds 10
-    return (Connect-GlobalProtect)
-}
-
 $Script:VpnSince = $null      # when the VPN was last (re)connected by this runner
 $Script:VpnBackoff = 1
 
@@ -360,12 +395,12 @@ function Ensure-Vpn {
     if (Test-Rosie) {
         if ($null -eq $Script:VpnSince) { $Script:VpnSince = Get-Date; Write-Log "VPN: Rosie reachable" }
         if (((Get-Date) - $Script:VpnSince).TotalMinutes -lt $VpnRestartMinutes) { return $true }
-        Close-Rosie
-        $ok = Restart-GlobalProtect
-    } else {
-        Close-Rosie
-        $ok = Connect-GlobalProtect
-    }
+        Write-Log "VPN: restarting GlobalProtect ($VpnRestartMinutes min after the last connect)"
+    } elseif (Wait-Rosie 30) { return $true }   # a short network hiccup: leave the VPN alone
+    Close-Rosie
+    # An error counts as a failed connect, so it also gets a screenshot and the growing wait.
+    try { $ok = Connect-GlobalProtect }
+    catch { Write-Log "VPN: error: $_"; Save-Screenshot "vpn_error"; $ok = $false }
     if ($ok) { $Script:VpnSince = Get-Date; $Script:VpnBackoff = 1; return $true }
     $wait = [math]::Min(30, 2 * $Script:VpnBackoff)
     Write-Log "VPN: connect failed; trying again in $wait min"

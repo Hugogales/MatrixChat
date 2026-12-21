@@ -174,18 +174,21 @@ turn off.
    powershell -ExecutionPolicy Bypass -File .\Install-WerewolfRunner.ps1
    ```
    This registers the Scheduled Task **WerewolfRunner** (at logon, hidden, restarted if it stops)
-   and starts it.
-   * Remove it with `Unregister-ScheduledTask -TaskName WerewolfRunner -Confirm:$false`.
+   and starts it. It also registers **WerewolfRunnerStopGP**, which the runner uses to stop
+   GlobalProtect's service. That needs administrator rights, so accept the one UAC prompt.
+   * Remove both from an administrator PowerShell:
+     `Unregister-ScheduledTask -TaskName WerewolfRunner, WerewolfRunnerStopGP -Confirm:$false`.
    * See whether it's running with `Get-ScheduledTask WerewolfRunner`.
 
 **After updating `WerewolfRunner.ps1`,** restart it: Ctrl+C and run it again, or, if it's installed,
-`Stop-ScheduledTask WerewolfRunner; Start-ScheduledTask WerewolfRunner`. The job on Rosie isn't affected.
+run `Install-WerewolfRunner.ps1` again. The job on Rosie isn't affected.
 
 **What the runner does, in a loop:**
 * **Screen:** move the mouse one pixel and back once a minute, also while waiting to retry the VPN.
 * **VPN:**
-  * if Rosie isn't reachable, connect as above;
-  * **23 h 55 min after each connect**, end GlobalProtect (`PanGPA.exe`), start it again and sign in.
+  * if Rosie isn't reachable for 30 s, shut GlobalProtect down completely (the app `PanGPA.exe` and
+    the service `PanGPS.exe`), start it again and connect as above;
+  * do the same **23 h 20 min after each connect**, before GlobalProtect's "will deactivate in 30 min" popup.
 * **SSH:** keep one Posh-SSH session (reconnect if it drops). Run
   `next_job.sh run6 --status` every 5–15 minutes (random within that range, never less than 5),
   and right after the running job's end time.
@@ -194,7 +197,7 @@ turn off.
 
 **Logs:** `logs\runner_YYYYMMDD.log` next to the script. When a sign-in step can't find what it
 needs, the runner also saves a full-screen screenshot (`logs\*_gp_connect.png`,
-`*_signin_window.png`, `*_pin_window.png`, `*_after_pin.png`); for the Connect step it also writes
+`*_signin_window.png`, `*_pin_window.png`, `*_after_pin.png`, `*_vpn_error.png`); for the Connect step it also writes
 `logs\*_gp_tree.txt`, every element Windows sees in GlobalProtect's windows. Check them if the VPN
 step fails. `Inspect-GlobalProtect.ps1` (same folder) shows the same on demand without clicking
 anything.
@@ -229,6 +232,7 @@ anything.
 | "no working python on dh-dgx1-…" | V100 nodes need the torch-cu126 overlay (see `scripts/training/werewolf_continuous/README.md`, "Python on the GPU nodes"). |
 | Windows log: `VPN: no Connect control in N GlobalProtect window(s)` | The runner saved `logs\<time>_gp_connect.png` (screenshot) and `logs\<time>_gp_tree.txt` (what Windows sees inside GlobalProtect). Also check `GP_SHORTCUT` in `.env`. To look yourself: open the GlobalProtect panel (not connected), then run `powershell -ExecutionPolicy Bypass -File .\Inspect-GlobalProtect.ps1` (writes `logs\<time>_gp_inspect.txt` + `.png`), and `... -File .\Inspect-GlobalProtect.ps1 -Hover` while holding the mouse over Connect (writes `logs\<time>_gp_hover.txt`). Send those files and I'll adjust the matching. |
 | `VPN: no sign-in window` / `no PIN window` | The sign-in window's title or layout differs from what the runner expects (any window titled "Sign in", "Login", "Microsoft" or "MSOE"). Send the screenshot; I'll adjust the matching. |
+| `VPN: ended the app only, not the PanGPS service` | The WerewolfRunnerStopGP task is missing. Run `Install-WerewolfRunner.ps1` again and accept the administrator prompt. |
 | Windows log: `SSH: ... error` | Wrong `ROSIE_PASSWORD`, or the VPN dropped (the runner reconnects on its own). |
 | `queued job …` alert and it waits long | Every H100/V100 is busy. The queued 3-H100 job starts when 3 free up; nothing else to do. |
 | You want the old behaviour (hold GPUs idle on failure) | `HOLD_ON_FAILURE=1` in `runs/run6.env`, then `start.sh run6`. |
